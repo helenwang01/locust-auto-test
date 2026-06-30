@@ -1,5 +1,0 @@
-[
-  "test_auth_token.py::test_get_token_uses_config_when_no_env",
-  "test_create_users.py::test_create_users_batches",
-  "test_token_api.py::test_get_token_with_explicit_url"
-]

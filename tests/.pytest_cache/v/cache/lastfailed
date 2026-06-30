@@ -1,4 +1,0 @@
-{
-  "test_create_users.py": true,
-  "test_create_users.py::test_create_users_batches": true
-}
