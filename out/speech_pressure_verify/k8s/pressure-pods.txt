@@ -1,0 +1,4 @@
+NAME                                   READY   STATUS    RESTARTS   AGE   IP             NODE                     NOMINATED NODE   READINESS GATES
+shijian-jmeter-qa-sdb-64c-exporter-0   1/1     Running   0          24h   172.30.5.211   abtest.np-kr2ohp3t.195   <none>           <none>
+shijian-jmeter-qa-sdb-64c-master-0     1/1     Running   0          24h   172.30.5.111   abtest.np-kr2ohp3t.195   <none>           <none>
+shijian-jmeter-qa-sdb-64c-worker-0     1/1     Running   0          24h   172.30.5.241   abtest.np-kr2ohp3t.195   <none>           <none>

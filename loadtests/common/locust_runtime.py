@@ -41,14 +41,18 @@ def require_cli_num_users(environment: Any, *, hint: str = "") -> int:
 def local_worker_count(environment: Any) -> int:
     """Return the number of local/distributed worker processes participating in this run."""
     parsed = getattr(environment, "parsed_options", None)
+    explicit_worker_count = getattr(parsed, "worker_count", None) if parsed is not None else None
+    if isinstance(explicit_worker_count, (int, float)) and int(explicit_worker_count) >= 1:
+        return int(explicit_worker_count)
+
+    expected_workers = getattr(parsed, "expect_workers", None) if parsed is not None else None
+    if isinstance(expected_workers, (int, float)) and int(expected_workers) >= 1:
+        return int(expected_workers)
+
     processes = getattr(parsed, "processes", None) if parsed is not None else None
     if isinstance(processes, (int, float)) and int(processes) >= 1:
         return int(processes)
 
-    runner = getattr(environment, "runner", None)
-    worker_count = getattr(runner, "worker_count", None) if runner is not None else None
-    if isinstance(worker_count, (int, float)) and int(worker_count) >= 1:
-        return int(worker_count)
     return 1
 
 
@@ -74,4 +78,3 @@ def global_user_index_for_worker(raw_idx: int, *, ring_total: int, worker_index:
     if worker_index < 0 or worker_index >= worker_count:
         raise ValueError("worker_index must be in 0..worker_count-1")
     return (((raw_idx - 1) * worker_count + worker_index) % ring_total) + 1
-

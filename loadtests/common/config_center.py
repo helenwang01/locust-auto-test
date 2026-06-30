@@ -27,6 +27,21 @@ class SpeechHttpConfig:
 
 
 @dataclass(frozen=True)
+class SpeechRecognitionsHttpConfig:
+    base_url: str
+    org: str
+    app: str
+    headers: dict[str, str]
+    username: str
+    audio_file_path: str
+    audio_format: str
+    audio_sample_rate: int
+    audio_bits_per_sample: int
+    audio_channels: int
+    request_id_prefix: str
+
+
+@dataclass(frozen=True)
 class DataSeedConfig:
     user_prefix: str
     user_password: str
@@ -136,6 +151,39 @@ class LoadtestConfigCenter:
             username=self._require_str(self.loc.get("speech_username"), "locust.speech_username"),
             file_id=self._require_str(self.loc.get("speech_file_id"), "locust.speech_file_id"),
             target_qps=target_qps,
+        )
+
+    def speech_recognitions_http(self) -> SpeechRecognitionsHttpConfig:
+        return SpeechRecognitionsHttpConfig(
+            base_url=self._require_str(self.rest.base, "rest.rest_url"),
+            org=self._require_str(self.rest.org, "rest.org_name"),
+            app=self._require_str(self.rest.app, "rest.app_name"),
+            headers=self.rest.headers(authorization=self.authorization),
+            username=self._require_str(self.loc.get("speech_recognitions_username"), "locust.speech_recognitions_username"),
+            audio_file_path=self._require_str(
+                self.loc.get("speech_recognitions_audio_file_path"),
+                "locust.speech_recognitions_audio_file_path",
+            ),
+            audio_format=self._require_str(
+                self.loc.get("speech_recognitions_audio_format"),
+                "locust.speech_recognitions_audio_format",
+            ),
+            audio_sample_rate=self._require_int(
+                self.loc.get("speech_recognitions_audio_sample_rate"),
+                "locust.speech_recognitions_audio_sample_rate",
+            ),
+            audio_bits_per_sample=self._require_int(
+                self.loc.get("speech_recognitions_audio_bits_per_sample"),
+                "locust.speech_recognitions_audio_bits_per_sample",
+            ),
+            audio_channels=self._require_int(
+                self.loc.get("speech_recognitions_audio_channels"),
+                "locust.speech_recognitions_audio_channels",
+            ),
+            request_id_prefix=self._require_str(
+                self.loc.get("speech_recognitions_request_id_prefix"),
+                "locust.speech_recognitions_request_id_prefix",
+            ),
         )
 
     def data_seed_config(self) -> DataSeedConfig:

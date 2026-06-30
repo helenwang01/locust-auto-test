@@ -23,10 +23,22 @@
 locust -f loadtests/http/locustfile_speech_transcriptions.py --headless -u 20 -r 5 -t 5m --csv out/speech_transcriptions
 ```
 
-3. 长连接单聊压测
+3. HTTP 单接口压测（语音识别）
 ```bash
-locust -f locustfile_singlechat_online.py --headless -u 20 -r 1 -t 7m --csv out/singlechat_online
+locust -f loadtests/http/locustfile_speech_recognitions.py --headless -u 20 -r 5 -t 5m --csv out/speech_recognitions
 ```
+
+语音识别音频样本已放在 `loadtests/http/assets/`，pod 内也可直接用相对路径读取。
+
+4. 长连接单聊压测
+```bash
+locust -f loadtests/longconn/locustfile_singlechat_online.py --headless -u 20 -r 1 -t 7m --csv out/singlechat_online
+```
+
+5. 长连接聊天室压测
+- 推荐使用 `scripts/start_chatroom_pressure.sh` 启动分布式压测。
+- 该脚本默认支持每个 worker Pod 起多个 worker 进程，适合把单 Pod CPU 推到更高利用率。
+- 压测记录、问题记录与代码改动记录统一放在 [record/](./record/README.md)。
 
 ## 目录
 - `docs/specs/core.md`：唯一主规范（SSOT）
@@ -37,3 +49,4 @@ locust -f locustfile_singlechat_online.py --headless -u 20 -r 1 -t 7m --csv out/
 - `apis/`：REST API 封装
 - `utils/`：配置与基础能力
 - `tests/`：回归与校验
+- `record/`：压测记录、问题记录、改动记录

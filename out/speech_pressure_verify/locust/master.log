@@ -1,0 +1,9 @@
+[2026-06-23 11:18:52,826] shijian-jmeter-qa-sdb-64c-master-0/INFO/locust.main: Starting Locust 2.44.1
+[2026-06-23 11:18:52,871] shijian-jmeter-qa-sdb-64c-master-0/INFO/locust.runners: shijian-jmeter-qa-sdb-64c-worker-0_23f23462bab34438923f5670aadf2a7a (index 0) reported as ready. 1 workers connected.
+[2026-06-23 11:18:53,828] shijian-jmeter-qa-sdb-64c-master-0/INFO/locust.main: Run time limit set to 60 seconds
+[2026-06-23 11:18:53,829] shijian-jmeter-qa-sdb-64c-master-0/INFO/locust.runners: Sending spawn jobs of 200 users at 10.00 spawn rate to 1 ready workers
+[2026-06-23 11:19:12,899] shijian-jmeter-qa-sdb-64c-master-0/INFO/locust.runners: All users spawned: {"SpeechTranscriptionsHotspotUser": 200} (200 total users)
+[2026-06-23 11:19:53,830] shijian-jmeter-qa-sdb-64c-master-0/INFO/locust.main: --run-time limit reached, shutting down
+[2026-06-23 11:19:53,856] shijian-jmeter-qa-sdb-64c-master-0/INFO/locust.runners: Worker 'shijian-jmeter-qa-sdb-64c-worker-0_23f23462bab34438923f5670aadf2a7a' (index 0) quit. 0 workers ready.
+[2026-06-23 11:19:53,856] shijian-jmeter-qa-sdb-64c-master-0/INFO/locust.runners: The last worker quit, stopping test.
+[2026-06-23 11:19:54,832] shijian-jmeter-qa-sdb-64c-master-0/INFO/locust.main: Shutting down (exit code 0)

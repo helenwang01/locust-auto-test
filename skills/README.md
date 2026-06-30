@@ -16,4 +16,4 @@
 
 ## 维护原则
 - 技能只写步骤与命令，不重复规则定义。
-- 引用脚本路径必须与仓库当前真实路径一致。
+- 引用脚本路径必须与仓库当前真实路径一致，长连接入口统一指向 `loadtests/longconn/locustfile_singlechat_online.py`。

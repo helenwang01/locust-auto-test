@@ -1,11 +1,15 @@
 .DS_Store
+out/
+record/*/*.tmp
+record/*/*.log
+record/*/*.out
+record/*/*.csv
+record/*/*.json
+record/*/*.txt
+Desktop/
 .idea/
 .vscode/
-.pytest_cache/
 __pycache__/
+**/__pycache__/
 *.pyc
-
-.venv/
-
-# runtime outputs
-out/
+record/

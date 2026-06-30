@@ -27,7 +27,6 @@ from loadtests.common.locust_runtime import (
     global_user_index_for_worker,
     local_worker_count,
     local_worker_index,
-    require_cli_num_users,
 )
 from utils.msync_client import MsyncClient
 from utils.rest_client import RestClient
@@ -40,6 +39,7 @@ def _(parser):
     parser.add_argument("--sender-per-room", type=int, default=None, help="每个聊天室发送者人数；不传则读取场景默认值")
     parser.add_argument("--room-msg-rps", type=float, default=None, help="每个聊天室目标发送速率（条/秒）；不传则读取场景默认值")
     parser.add_argument("--chatroom-message", type=str, default="", help="聊天室消息正文，空则使用 config 中默认")
+    parser.add_argument("--worker-count", type=int, default=None, help="分布式 worker 总数；K8s 多 worker 时用于稳定分配用户编号")
     parser.add_argument("--enable-receive-metrics", action="store_true", help="开启下行收包解析指标；默认关闭以减少压测机开销")
     parser.add_argument("--enable-ack-metrics", action="store_true", help="开启 send_to_ack 指标；默认关闭以减少压测机开销")
 
@@ -272,13 +272,8 @@ class ChatroomRestOnlineUser(User):
     def __init__(self, environment):
         super().__init__(environment)
         self.cfg = _load_runtime_scenario(environment)
-        self._ring_total = require_cli_num_users(environment)
         self._expected_total = self.cfg.room_count * self.cfg.users_per_room
-        if self._ring_total != self._expected_total:
-            raise RuntimeError(
-                f"locust -u 必须等于 room_count * users_per_room，当前 -u={self._ring_total}，"
-                f"期望={self.cfg.room_count}*{self.cfg.users_per_room}={self._expected_total}"
-            )
+        self._ring_total = self._expected_total
 
         raw_idx = next(_USER_COUNTER)
         self.worker_index = local_worker_index(environment)

@@ -53,12 +53,12 @@
 ## 4. 压测脚本规范
 
 ### 4.1 HTTP 压测
-- 脚本：`loadtests/http/locustfile_speech_transcriptions.py`
+- 脚本：`loadtests/http/locustfile_speech_transcriptions.py` / `loadtests/http/locustfile_speech_recognitions.py`
 - `host` 必须从 `rest.<active_env>.rest_url` 派生。
 - 失败日志必须包含可定位信息（状态码、URL、错误类型、响应片段）。
 
 ### 4.2 长连接压测
-- 入口脚本：`locustfile_singlechat_online.py`
+- 入口脚本：`loadtests/longconn/locustfile_singlechat_online.py`
 - 连接脚本：`loadtests/longconn/locustfile_singlechat_online.py`
 - 连接参数必须来自 `locust.<active_env>`。
 - 其它行为参数来自 `locust` 场景字段（以配置中心定义为准）。

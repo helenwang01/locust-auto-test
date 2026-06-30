@@ -1,0 +1,80 @@
+NAME                                                       READY   STATUS      RESTARTS        AGE     IP             NODE                       NOMINATED NODE   READINESS GATES
+clickhouse-keeper-0                                        1/1     Running     0               105d    172.30.1.113   worker.np-5yd3mj6n.1       <none>           <none>
+clickhouse-shard0-0                                        1/1     Running     3 (58d ago)     110d    172.30.2.125   worker.np-5yd3mj6n.2       <none>           <none>
+config-server-5ff56f8dc7-6wmjp                             2/2     Running     0               19d     172.30.0.110   worker.np-5yd3mj6n.10      <none>           <none>
+easemob-admin-5b6648c875-25gp6                             2/2     Running     1 (6d20h ago)   11d     172.30.2.156   worker.np-5yd3mj6n.2       <none>           <none>
+easemob-admin-schedule-9899dccd8-p5xdw                     2/2     Running     1 (6d20h ago)   11d     172.30.0.245   worker.np-5yd3mj6n.0       <none>           <none>
+easemob-ai-agent-76779499d8-x974n                          2/2     Running     1 (6d20h ago)   40d     172.30.1.222   worker.np-5yd3mj6n.1       <none>           <none>
+easemob-gateway-5ffc4645bf-brhv4                           2/2     Running     0               45h     172.30.2.111   worker.np-5yd3mj6n.9       <none>           <none>
+easemob-gateway-search-78b68bdb87-2mgm2                    2/2     Running     2 (6d20h ago)   25d     172.30.2.147   worker.np-5yd3mj6n.2       <none>           1/1
+easemob-im-callback-dispatcher-576654d9bf-9brpj            2/2     Running     0               18d     172.30.0.96    worker.np-5yd3mj6n.10      <none>           <none>
+easemob-im-circle-6d45f85d7c-v5xj2                         2/2     Running     1 (6d20h ago)   40d     172.30.2.140   worker.np-5yd3mj6n.2       <none>           <none>
+easemob-im-clean-74cbcdc74c-w9g6m                          2/2     Running     1 (6d20h ago)   29d     172.30.2.21    worker.np-5yd3mj6n.9       <none>           <none>
+easemob-im-data-8476c6979d-vlzxx                           2/2     Running     1 (6d20h ago)   12d     172.30.2.4     worker.np-5yd3mj6n.2       <none>           <none>
+easemob-im-databridge-5689866945-dzp8s                     2/2     Running     0               18h     172.30.0.151   worker.np-5yd3mj6n.0       <none>           <none>
+easemob-im-fusion-0                                        2/2     Running     0               21h     172.30.0.242   worker.np-5yd3mj6n.0       <none>           1/1
+easemob-im-fusion-1                                        2/2     Running     0               21h     172.30.1.234   worker.np-5yd3mj6n.1       <none>           1/1
+easemob-im-fusion-2                                        2/2     Running     0               21h     172.30.2.220   worker.np-5yd3mj6n.9       <none>           1/1
+easemob-im-fusion-ops-5985844ffd-fc6wq                     1/1     Running     0               33d     172.30.0.35    worker.np-5yd3mj6n.10      <none>           <none>
+easemob-im-group-7c5bf79cb7-hbshl                          2/2     Running     0               43h     172.30.2.10    worker.np-5yd3mj6n.9       <none>           <none>
+easemob-im-history-7cf9647cf9-ncf92                        2/2     Running     0               40d     172.30.1.245   worker.np-5yd3mj6n.1       <none>           <none>
+easemob-im-kms-56b89b7cf-s879q                             2/2     Running     0               29d     172.30.0.19    worker.np-5yd3mj6n.0       <none>           <none>
+easemob-im-message-roaming-api-7f89cfcbb4-5mbn5            2/2     Running     0               21h     172.30.2.176   worker.np-5yd3mj6n.9       <none>           <none>
+easemob-im-metadata-84fbfc5797-htl8c                       2/2     Running     1 (6d20h ago)   14d     172.30.0.40    worker.np-5yd3mj6n.0       <none>           <none>
+easemob-im-moderation-7664cd97f7-svsdr                     2/2     Running     1 (6d20h ago)   11d     172.30.2.50    worker.np-5yd3mj6n.9       <none>           <none>
+easemob-im-presence-notice-6d4db5d864-6c6pb                2/2     Running     0               29d     172.30.2.189   worker.np-5yd3mj6n.9       <none>           <none>
+easemob-im-presence-store-5f9fd9d575-48zf9                 2/2     Running     0               29d     172.30.0.180   worker.np-5yd3mj6n.10      <none>           <none>
+easemob-im-push2-batch-f54bf55bc-sv67d                     2/2     Running     1 (6d20h ago)   40d     172.30.2.211   worker.np-5yd3mj6n.2       <none>           <none>
+easemob-im-push2-new-6cc44bdc54-rscqk                      2/2     Running     1 (6d20h ago)   40d     172.30.0.51    worker.np-5yd3mj6n.0       <none>           <none>
+easemob-im-push2-notification-repair-5c4cd4b6df-tzb58      2/2     Running     0               40d     172.30.2.80    worker.np-5yd3mj6n.9       <none>           <none>
+easemob-im-reaction-77f4bb4544-kpfqw                       2/2     Running     1 (6d20h ago)   29d     172.30.2.182   worker.np-5yd3mj6n.9       <none>           <none>
+easemob-im-rest-clean-bdf6f6bd8-mhzjz                      2/2     Running     1 (6d20h ago)   29d     172.30.0.153   worker.np-5yd3mj6n.10      <none>           <none>
+easemob-im-rest-group-df557b696-74pz4                      2/2     Running     0               9d      172.30.2.164   worker.np-5yd3mj6n.9       <none>           <none>
+easemob-im-rest2-7d78bfd6cf-4mrrz                          2/2     Running     1 (6d20h ago)   6d21h   172.30.2.5     worker.np-5yd3mj6n.9       <none>           <none>
+easemob-im-rest2-chatfile-6c5f7db7bd-zl9md                 2/2     Running     1 (6d20h ago)   6d21h   172.30.1.57    worker.np-5yd3mj6n.1       <none>           <none>
+easemob-im-session-api-c5f98bb7-dgn9b                      2/2     Running     0               41h     172.30.0.79    worker.np-5yd3mj6n.0       <none>           <none>
+easemob-im-smsmail-5c77fcb58d-62vvf                        2/2     Running     0               40d     172.30.2.124   worker.np-5yd3mj6n.2       <none>           <none>
+easemob-im-status-5bd6bc8cd7-5r289                         2/2     Running     6 (6d23h ago)   40d     172.30.0.238   worker.np-5yd3mj6n.0       <none>           <none>
+easemob-im-textparse-6cd5ccf57c-ktt87                      2/2     Running     1 (6d20h ago)   40d     172.30.2.100   worker.np-5yd3mj6n.2       <none>           <none>
+easemob-im-translation-api-d57857b64-js6vg                 2/2     Running     1 (6d20h ago)   40d     172.30.0.158   worker.np-5yd3mj6n.10      <none>           <none>
+easemob-im-translation-ms-5554666b-pwq6q                   2/2     Running     0               40d     172.30.1.233   worker.np-5yd3mj6n.1       <none>           <none>
+easemob-moderation-69bb96954-mvsd6                         2/2     Running     1 (6d20h ago)   39d     172.30.0.28    worker.np-5yd3mj6n.0       <none>           <none>
+easemob-notice-59948d6bcf-9n5jr                            2/2     Running     1 (6d20h ago)   40d     172.30.1.24    worker.np-5yd3mj6n.1       <none>           <none>
+easemob-os-backend-77c6c6d8b9-xkn7r                        2/2     Running     1 (6d20h ago)   15d     172.30.0.63    worker.np-5yd3mj6n.10      <none>           <none>
+easemob-push-one-7b996c66f8-sv4nl                          2/2     Running     1 (6d20h ago)   15d     172.30.2.196   worker.np-5yd3mj6n.9       <none>           <none>
+easemob-smart-moderation-6ddb54f95b-mwnvk                  2/2     Running     2 (6d20h ago)   40d     172.30.0.155   worker.np-5yd3mj6n.10      <none>           <none>
+fluent-bit-69568bbc7-bqr5c                                 1/1     Running     0               42h     172.30.4.207   flink-tidb.np-pc63pwd3.3   <none>           <none>
+fluent-bit-k8s-logs-542q4                                  1/1     Running     0               45h     172.30.11.41   flink.np-hoey92mr.8        <none>           <none>
+fluent-bit-k8s-logs-6q9sf                                  1/1     Running     0               45h     172.30.0.82    worker.np-5yd3mj6n.0       <none>           <none>
+fluent-bit-k8s-logs-857rn                                  1/1     Running     0               45h     172.30.7.133   flink.np-hoey92mr.3        <none>           <none>
+fluent-bit-k8s-logs-d4c4s                                  1/1     Running     0               45h     172.30.3.203   flink.np-hoey92mr.9        <none>           <none>
+fluent-bit-k8s-logs-f2468                                  1/1     Running     0               45h     172.30.4.171   flink.np-hoey92mr.10       <none>           <none>
+fluent-bit-k8s-logs-fm5rd                                  1/1     Running     0               45h     172.30.4.140   flink-tidb.np-pc63pwd3.3   <none>           <none>
+fluent-bit-k8s-logs-hbdd8                                  1/1     Running     0               45h     172.30.7.159   flink-tidb.np-pc63pwd3.2   <none>           <none>
+fluent-bit-k8s-logs-jjk6l                                  1/1     Running     0               45h     172.30.7.240   flink.np-hoey92mr.2        <none>           <none>
+fluent-bit-k8s-logs-lhtkg                                  1/1     Running     0               45h     172.30.2.121   worker.np-5yd3mj6n.9       <none>           <none>
+fluent-bit-k8s-logs-mknvd                                  1/1     Running     0               45h     172.30.11.2    flink.np-hoey92mr.11       <none>           <none>
+fluent-bit-k8s-logs-nvp5q                                  1/1     Running     0               45h     172.30.0.55    worker.np-5yd3mj6n.10      <none>           <none>
+fluent-bit-k8s-logs-qq47v                                  1/1     Running     0               24h     172.30.5.95    abtest.np-kr2ohp3t.195     <none>           <none>
+fluent-bit-k8s-logs-sztkm                                  1/1     Running     0               45h     172.30.1.154   worker.np-5yd3mj6n.1       <none>           <none>
+fluent-bit-k8s-logs-vjprk                                  1/1     Running     0               45h     172.30.2.230   worker.np-5yd3mj6n.2       <none>           <none>
+kafka-exporter-prometheus-kafka-exporter-6689ffff7-t6lbl   1/1     Running     0               139d    172.30.2.113   worker.np-5yd3mj6n.2       <none>           <none>
+kafka-group-cleaner-29704532-858lr                         0/1     Completed   0               62s     172.30.5.15    abtest.np-kr2ohp3t.195     <none>           <none>
+kafka-group-cleaner-29704533-548l6                         0/1     Completed   0               2s      172.30.5.56    abtest.np-kr2ohp3t.195     <none>           <none>
+kafka-sandbox-broker-0                                     2/2     Running     0               58d     172.30.1.201   worker.np-5yd3mj6n.1       <none>           1/1
+kafka-sandbox-broker-1                                     2/2     Running     0               58d     172.30.2.243   worker.np-5yd3mj6n.2       <none>           <none>
+kafka-sandbox-controller-0                                 2/2     Running     0               58d     172.30.0.134   worker.np-5yd3mj6n.10      <none>           <none>
+kafka-sandbox-controller-1                                 2/2     Running     0               58d     172.30.1.133   worker.np-5yd3mj6n.1       <none>           <none>
+kafka-sandbox-controller-2                                 2/2     Running     0               58d     172.30.2.138   worker.np-5yd3mj6n.2       <none>           <none>
+kafka-sandbox-logs-controller-0                            2/2     Running     1 (66d ago)     225d    172.30.0.106   worker.np-5yd3mj6n.0       <none>           <none>
+livebook-67758d5fbb-xw794                                  1/1     Running     0               153d    172.30.1.54    worker.np-5yd3mj6n.1       <none>           1/1
+metering-collector-64d4bd65d6-t6zks                        1/1     Running     0               43h     172.30.2.85    worker.np-5yd3mj6n.9       <none>           <none>
+msync-0                                                    2/2     Running     0               16h     172.30.0.54    worker.np-5yd3mj6n.10      <none>           1/1
+msync-gateway-0                                            2/2     Running     0               16h     172.30.0.86    worker.np-5yd3mj6n.10      <none>           1/1
+msync-proxy-0                                              2/2     Running     0               40h     172.30.0.194   worker.np-5yd3mj6n.10      <none>           1/1
+nginx-564576bf7b-7vtth                                     2/2     Running     0               33d     172.30.0.197   worker.np-5yd3mj6n.0       <none>           1/1
+nginx-proxy-7f5bcd54f7-c9wb8                               2/2     Running     0               43h     172.30.0.218   worker.np-5yd3mj6n.0       <none>           1/1
+opensearch-ingestion-8567bb5df6-fk4h6                      1/1     Running     0               13d     172.30.2.120   worker.np-5yd3mj6n.2       <none>           <none>
+search-admin-654875cf44-d4fzm                              1/1     Running     0               23h     172.30.2.79    worker.np-5yd3mj6n.9       <none>           1/1
+search-gateway-58b69c7dd8-dfmj7                            1/1     Running     0               15h     172.30.2.59    worker.np-5yd3mj6n.9       <none>           <none>
+tenant-resource-manager-5d58468ffd-9xfr6                   1/1     Running     0               13d     172.30.2.11    worker.np-5yd3mj6n.9       <none>           <none>

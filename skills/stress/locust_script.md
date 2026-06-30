@@ -7,7 +7,7 @@
 
 ## 当前脚本路径
 - HTTP：`loadtests/http/locustfile_speech_transcriptions.py`
-- 长连接：`locustfile_singlechat_online.py`（包装入口）
+- 长连接：`loadtests/longconn/locustfile_singlechat_online.py`
 
 ## 最小要求
 1. 所有配置由公共配置类读取。
