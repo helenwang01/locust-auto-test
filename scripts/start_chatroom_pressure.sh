@@ -3,7 +3,7 @@ set -euo pipefail
 
 NS="${NS:-shijiange-jmeter-qa}"
 MASTER_POD="${MASTER_POD:-shijian-jmeter-qa-sdb-64c-master-0}"
-WORKER_PODS=(${WORKER_PODS:-shijian-jmeter-qa-sdb-64c-worker-0 shijian-jmeter-qa-sdb-64c-worker-1})
+WORKER_PODS=(${WORKER_PODS:-shijian-jmeter-qa-sdb-64c-worker-0 shijian-jmeter-qa-sdb-64c-worker-1 shijian-jmeter-qa-sdb-64c-worker-2 shijian-jmeter-qa-sdb-64c-worker-3})
 LOCUSTFILE="${LOCUSTFILE:-loadtests/longconn/locustfile_chatroom_online.py}"
 MASTER_CMD="${MASTER_CMD:-locust -f ${LOCUSTFILE} --master --headless}"
 WORKER_CMD="${WORKER_CMD:-locust -f ${LOCUSTFILE} --worker --master-host=shijian-jmeter-qa-sdb-64c-master.shijiange-jmeter-qa.svc.cluster.local --master-port=5557}"

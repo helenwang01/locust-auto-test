@@ -78,6 +78,9 @@ locust:
   client_resource: locust  # 长连接登录 resource / client 标识
   debug: false  # 是否开启调试日志（依脚本实现）
   console_log: true  # 是否在控制台输出连接等业务日志
+  enable_lz4_compression: true  # 是否声明 transport 级 LZ4 并在协商后启用
+  msync_compress_algorimth: 0  # 外层 MSync.compress_algorimth，0 表示不压缩
+  ntp_key: ""  # Provision.ntp_key，默认留空，按需由服务端/环境注入
 
   message: hello  # 单聊等场景默认消息正文（聊天室场景可单独覆盖）
   singlechat_message_interval_s: 1.0  # 单聊发消息间隔（秒）；并发用户数用 locust -u，时长用 locust -t

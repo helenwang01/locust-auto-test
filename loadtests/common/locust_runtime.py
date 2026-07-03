@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 
@@ -61,10 +62,32 @@ def local_worker_index(environment: Any) -> int:
     runner = getattr(environment, "runner", None)
     worker_index = getattr(runner, "worker_index", 0) if runner is not None else 0
     if isinstance(worker_index, (int, float)) and int(worker_index) >= 0:
-        return int(worker_index)
+        resolved = int(worker_index)
+        remap = _worker_index_remap()
+        return remap.get(resolved, resolved)
     if local_worker_count(environment) > 1:
         raise RuntimeError("Locust worker index is not assigned yet; cannot split users across worker processes")
     return 0
+
+
+def _worker_index_remap() -> dict[int, int]:
+    """Parse LOCUST_WORKER_INDEX_REMAP like '36:9,37:17' for live worker replacement."""
+    raw = os.environ.get("LOCUST_WORKER_INDEX_REMAP", "").strip()
+    if not raw:
+        return {}
+
+    remap: dict[int, int] = {}
+    for pair in raw.split(","):
+        if not pair.strip():
+            continue
+        src, sep, dst = pair.partition(":")
+        if not sep:
+            continue
+        try:
+            remap[int(src.strip())] = int(dst.strip())
+        except ValueError:
+            continue
+    return remap
 
 
 def global_user_index_for_worker(raw_idx: int, *, ring_total: int, worker_index: int, worker_count: int) -> int:
@@ -75,6 +98,5 @@ def global_user_index_for_worker(raw_idx: int, *, ring_total: int, worker_index:
         raise ValueError("ring_total must be >= 1")
     if worker_count < 1:
         raise ValueError("worker_count must be >= 1")
-    if worker_index < 0 or worker_index >= worker_count:
-        raise ValueError("worker_index must be in 0..worker_count-1")
-    return (((raw_idx - 1) * worker_count + worker_index) % ring_total) + 1
+    normalized_worker_index = worker_index % worker_count
+    return (((raw_idx - 1) * worker_count + normalized_worker_index) % ring_total) + 1

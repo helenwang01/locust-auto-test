@@ -46,6 +46,9 @@ class TcpSingleChatConfig:
     console_log: bool
     token_url: str
     token_headers: dict[str, str]
+    enable_lz4_compression: bool
+    msync_compress_algorimth: int
+    ntp_key: str
 
 
 class TcpConnectKwargs(TypedDict):
@@ -74,6 +77,9 @@ def _load_scenario() -> TcpSingleChatConfig:
         console_log=lc.console_log,
         token_url=lc.token_url,
         token_headers=lc.token_headers,
+        enable_lz4_compression=lc.enable_lz4_compression,
+        msync_compress_algorimth=lc.msync_compress_algorimth,
+        ntp_key=lc.ntp_key,
     )
 
 
@@ -127,6 +133,9 @@ def _client_options(cfg: TcpSingleChatConfig) -> dict[str, object]:
         "debug_mode": cfg.debug,
         "enable_console_log": cfg.console_log,
         "websocket_path": cfg.path,
+        "enable_lz4_compression": cfg.enable_lz4_compression,
+        "msync_compress_algorimth": cfg.msync_compress_algorimth,
+        "ntp_key": cfg.ntp_key,
     }
 
 

@@ -40,6 +40,12 @@ locust -f loadtests/longconn/locustfile_singlechat_online.py --headless -u 20 -r
 - 该脚本默认支持每个 worker Pod 起多个 worker 进程，适合把单 Pod CPU 推到更高利用率。
 - 压测记录、问题记录与代码改动记录统一放在 [record/](./record/README.md)。
 
+6. NTP 压测
+- 推荐使用 `scripts/start_ntp_pressure.sh` 启动分布式压测。
+- 参数顺序见 [loadtests/ntp/README.md](./loadtests/ntp/README.md)。
+- NTP 协议包独立放在 `utils/ntp/`，不与业务 protobuf 混用。
+- 最简用法：`NTP_HOST=... NTP_PORT=4123 NTP_KEY=... scripts/start_ntp_pressure.sh`
+
 ## 目录
 - `docs/specs/core.md`：唯一主规范（SSOT）
 - `docs/`：文档导航与规范目录说明

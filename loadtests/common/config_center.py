@@ -116,6 +116,9 @@ class LongConnScenarioConfig:
     console_log: bool
     token_url: str
     token_headers: dict[str, str]
+    enable_lz4_compression: bool
+    msync_compress_algorimth: int
+    ntp_key: str
     rest_base_url: str
     rest_org_name: str
     rest_app_name: str
@@ -414,6 +417,15 @@ class LoadtestConfigCenter:
             console_log=self._require_bool(self.loc.get("console_log"), "locust.console_log"),
             token_url=self.rest.token_url(),
             token_headers=self.rest.headers(authorization=self.authorization),
+            enable_lz4_compression=self._require_bool(
+                self.loc.get("enable_lz4_compression", False),
+                "locust.enable_lz4_compression",
+            ),
+            msync_compress_algorimth=self._require_int(
+                self.loc.get("msync_compress_algorimth", 0),
+                "locust.msync_compress_algorimth",
+            ),
+            ntp_key=str(self.loc.get("ntp_key", "") or ""),
             rest_base_url=self._require_str(self.rest.base, "rest.rest_url"),
             rest_org_name=self._require_str(self.rest.org, "rest.org_name"),
             rest_app_name=self._require_str(self.rest.app, "rest.app_name"),

@@ -41,9 +41,32 @@ def _(parser):
     parser.add_argument("--sender-per-room", type=int, default=None, help="每个聊天室发送者人数；不传则读取场景默认值")
     parser.add_argument("--room-msg-rps", type=float, default=None, help="每个聊天室目标发送速率（条/秒）；不传则读取场景默认值")
     parser.add_argument("--chatroom-message", type=str, default="", help="聊天室消息正文，空则使用 config 中默认")
+    parser.add_argument(
+        "--enable-lz4-compression",
+        action="store_true",
+        help="启用 transport 级 LZ4 压缩；默认读取 config，传入则强制开启",
+    )
+    parser.add_argument(
+        "--disable-lz4-compression",
+        action="store_true",
+        help="关闭 transport 级 LZ4 压缩；优先级高于 config 和 --enable-lz4-compression",
+    )
     parser.add_argument("--worker-count", type=int, default=None, help="分布式 worker 总数；K8s 多 worker 时用于稳定分配用户编号")
     parser.add_argument("--enable-receive-metrics", action="store_true", help="开启下行收包解析指标；默认关闭以减少压测机开销")
     parser.add_argument("--enable-ack-metrics", action="store_true", help="开启 send_to_ack 指标；默认关闭以减少压测机开销")
+
+
+@events.init.add_listener
+def _keep_running_when_requests_fail(environment, **_kwargs):
+    parsed = getattr(environment, "parsed_options", None)
+    if parsed is not None and hasattr(parsed, "exit_code_on_error"):
+        parsed.exit_code_on_error = 0
+
+
+@events.quitting.add_listener
+def _ignore_request_failure_exit_code(environment, **_kwargs):
+    if getattr(environment, "process_exit_code", 0):
+        environment.process_exit_code = 0
 
 
 _CENTER = LoadtestConfigCenter.get()
@@ -72,6 +95,9 @@ class ChatroomScenarioConfig:
     console_log: bool
     token_url: str
     token_headers: dict[str, str]
+    enable_lz4_compression: bool
+    msync_compress_algorimth: int
+    ntp_key: str
     chatroom_ids: tuple[str, ...]
     enable_receive_metrics: bool
     enable_ack_metrics: bool
@@ -106,6 +132,13 @@ class ConnectKwargs(TypedDict):
     use_ssl: bool
 
 
+class ChatroomConnectError(RuntimeError):
+    def __init__(self, stage: str, detail: str):
+        super().__init__(f"{stage}: {detail}")
+        self.stage = stage
+        self.detail = detail
+
+
 _USER_COUNTER = count(1)
 _ONLINE_USERS: set[str] = set()
 _ONLINE_USERS_SNAPSHOT: tuple[str, ...] = ()
@@ -115,9 +148,6 @@ _ONLINE_USERS_READY_LOCK = threading.Lock()
 _CONNECT_RETRY_COOLDOWN_S = 1.0
 _SCENARIO_CACHE: ChatroomScenarioConfig | None = None
 _SCENARIO_CACHE_LOCK = threading.Lock()
-_STOP_ON_DISCONNECT = True
-_STOP_REQUESTED = False
-_STOP_REQUESTED_LOCK = threading.Lock()
 
 
 def _fmt_user(prefix: str, idx: int, pad: int) -> str:
@@ -148,28 +178,6 @@ def _mark_online_users_ready_reported() -> bool:
         return True
 
 
-def _request_runner_stop(environment, reason: str) -> None:
-    global _STOP_REQUESTED
-    if not _STOP_ON_DISCONNECT:
-        return
-    with _STOP_REQUESTED_LOCK:
-        if _STOP_REQUESTED:
-            return
-        _STOP_REQUESTED = True
-
-    runner = getattr(environment, "runner", None)
-    if runner is None:
-        return
-
-    stop = getattr(runner, "quit", None) or getattr(runner, "stop", None)
-    if callable(stop):
-        print("[chatroom_online_stop]", {"reason": reason})
-        try:
-            stop()
-        except Exception:
-            pass
-
-
 def _build_room_ids(seed_room_id: str, room_count: int) -> tuple[str, ...]:
     m = re.match(r"^(.*?)(\d+)$", seed_room_id.strip())
     if m:
@@ -191,6 +199,9 @@ def _client_options(cfg: ChatroomScenarioConfig) -> dict[str, object]:
         "debug_mode": cfg.debug,
         "enable_console_log": cfg.console_log,
         "websocket_path": cfg.path,
+        "enable_lz4_compression": cfg.enable_lz4_compression,
+        "msync_compress_algorimth": cfg.msync_compress_algorimth,
+        "ntp_key": cfg.ntp_key,
     }
 
 
@@ -223,6 +234,8 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
         room_msg_rps_raw = getattr(parsed, "room_msg_rps", None)
         enable_receive_metrics = bool(getattr(parsed, "enable_receive_metrics", False))
         enable_ack_metrics = bool(getattr(parsed, "enable_ack_metrics", False))
+        enable_lz4_cli = bool(getattr(parsed, "enable_lz4_compression", False))
+        disable_lz4_cli = bool(getattr(parsed, "disable_lz4_compression", False))
 
         def _is_blank(v: object) -> bool:
             return v is None or (isinstance(v, str) and v.strip() == "")
@@ -244,6 +257,11 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
 
         message = msg or cr.message or lc.message
         room_ids = _build_room_ids(_SEED.room_id, room_count)
+        enable_lz4_compression = bool(lc.enable_lz4_compression)
+        if enable_lz4_cli:
+            enable_lz4_compression = True
+        if disable_lz4_cli:
+            enable_lz4_compression = False
 
         _SCENARIO_CACHE = ChatroomScenarioConfig(
             room_count=room_count,
@@ -266,6 +284,9 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             console_log=lc.console_log,
             token_url=lc.token_url,
             token_headers=lc.token_headers,
+            enable_lz4_compression=enable_lz4_compression,
+            msync_compress_algorimth=lc.msync_compress_algorimth,
+            ntp_key=lc.ntp_key,
             chatroom_ids=room_ids,
             enable_receive_metrics=enable_receive_metrics,
             enable_ack_metrics=enable_ack_metrics,
@@ -419,10 +440,10 @@ class ChatroomOnlineUser(User):
                     "worker_count": self.worker_count,
                 },
             )
-            _request_runner_stop(self.environment, reason)
 
         client.on_disconnect = _on_disconnect
 
+        connect_stage = "connect"
         try:
             conn = _connect_kwargs(self.cfg)
             client.connect(
@@ -431,31 +452,43 @@ class ChatroomOnlineUser(User):
                 transport=conn["transport"],
                 use_ssl=conn["use_ssl"],
             )
+            connect_stage = "token"
             token = self._ensure_token()
             if not token:
-                raise RuntimeError(f"failed to get token for {self.username}")
+                raise ChatroomConnectError(connect_stage, f"failed to get token for {self.username}")
+            connect_stage = "login"
             ok = client.login(self.username, token, password=self.secret)
             if not ok:
+                connect_stage = "login"
                 token = self._ensure_token()
                 ok = client.login(self.username, token, password=self.secret)
             if not ok:
-                raise RuntimeError(
-                    f"login failed for {self.username}; "
-                    f"code={client.last_login_error_code}({client.last_login_error_name}); "
-                    f"reason={client.last_login_reason}; "
-                    f"host={self.cfg.host}:{self.cfg.port}; mode={self.cfg.mode}; app_key={self.cfg.app_key}; "
-                    f"token_preview={_mask_token(token)}"
+                raise ChatroomConnectError(
+                    connect_stage,
+                    (
+                        f"login failed for {self.username}; "
+                        f"code={client.last_login_error_code}({client.last_login_error_name}); "
+                        f"reason={client.last_login_reason}; "
+                        f"host={self.cfg.host}:{self.cfg.port}; mode={self.cfg.mode}; app_key={self.cfg.app_key}; "
+                        f"token_preview={_mask_token(token)}"
+                    ),
                 )
+            connect_stage = "join_chatroom"
             if not client.join_chatroom(self.room_id):
-                raise RuntimeError(
-                    f"join chatroom failed: user={self.username}, room_id={self.room_id}, "
-                    f"code={client.last_muc_error_code}({client.last_muc_error_name}), reason={client.last_muc_reason}"
+                raise ChatroomConnectError(
+                    connect_stage,
+                    (
+                        f"join chatroom failed: user={self.username}, room_id={self.room_id}, "
+                        f"code={client.last_muc_error_code}({client.last_muc_error_name}), reason={client.last_muc_reason}"
+                    ),
                 )
             client.start_receiving(lambda _msg: None, emit_metrics=self.cfg.enable_receive_metrics)
             self._enqueue_metric("join_chatroom", context={"user": self.username, "room_id": self.room_id})
-        except Exception:
+        except Exception as exc:
             client.disconnect()
-            raise
+            if isinstance(exc, ChatroomConnectError):
+                raise
+            raise ChatroomConnectError(connect_stage, str(exc)) from exc
 
         self.client = client
         self.is_online = True

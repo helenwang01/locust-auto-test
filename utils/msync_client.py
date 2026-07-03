@@ -2,6 +2,7 @@ import logging
 import socket
 import ssl
 import struct
+import zlib
 import threading
 import time
 from typing import Optional, Callable, Dict
@@ -30,6 +31,11 @@ except Exception:
     WebSocketConnectionClosedException = ()  # type: ignore
     WebSocketTimeoutException = ()  # type: ignore
     HAS_WEBSOCKET = False
+
+try:
+    from .im_proto.lz4_codec import Lz4FrameError, Lz4TransportCodec
+except Exception:
+    from utils.im_proto.lz4_codec import Lz4FrameError, Lz4TransportCodec
 
 
 class MsyncClient:
@@ -82,6 +88,13 @@ class MsyncClient:
         self.last_muc_error_code: Optional[int] = None
         self.last_muc_error_name: Optional[str] = None
         self.last_muc_reason: Optional[str] = None
+        self.last_login_ntp_key: Optional[str] = getattr(options, "ntp_key", None)
+
+        self._lz4_encode_enabled = False
+        self._lz4_decode_enabled = False
+        self._lz4_negotiated = False
+        self._lz4_encoder = Lz4TransportCodec()
+        self._lz4_decoder = Lz4TransportCodec()
 
         # logger
         self.logger = logging.getLogger(f"MsyncClient_{id(self)}")
@@ -152,7 +165,34 @@ class MsyncClient:
 
     # --------------- io helpers ---------------
     def _send_packet(self, msync_msg: msync_pb2.MSync):
-        data = msync_msg.SerializeToString()
+        wire_msg = msync_pb2.MSync()
+        wire_msg.CopyFrom(msync_msg)
+        compress_algorimth = int(getattr(self.options, "msync_compress_algorimth", 0) or 0)
+        if wire_msg.HasField("compress_algorimth"):
+            wire_msg.ClearField("compress_algorimth")
+        if compress_algorimth > 0:
+            wire_msg.compress_algorimth = compress_algorimth
+            compressed = zlib.compress(wire_msg.payload)
+            if len(compressed) > len(wire_msg.payload):
+                wire_msg.ClearField("compress_algorimth")
+            else:
+                wire_msg.payload = compressed
+        data = wire_msg.SerializeToString()
+        if self._lz4_encode_enabled:
+            original_length = len(data)
+            dictionary_size = self._lz4_encoder.dictionary_size
+            try:
+                data = self._lz4_encoder.compress(data)
+            except Lz4FrameError as exc:
+                self.logger.warning("LZ4 compress failed user=%s err=%s", getattr(self, "current_username", ""), exc)
+                raise
+            self.logger.debug(
+                "LZ4 compress transport payload user=%s original_length=%s compressed_length=%s dictionary_size_before=%s",
+                getattr(self, "current_username", ""),
+                original_length,
+                len(data),
+                dictionary_size,
+            )
         if self.transport_type == "tcp":
             header = struct.pack(">I", len(data))
             assert self.socket is not None
@@ -195,6 +235,21 @@ class MsyncClient:
                         f"tcp peer closed while reading frame payload: expected={length}, got={len(payload)}"
                     )
                     return None
+                if self._lz4_decode_enabled:
+                    compressed_length = len(payload)
+                    dictionary_size = self._lz4_decoder.dictionary_size
+                    try:
+                        payload = self._lz4_decoder.decompress(payload)
+                    except Lz4FrameError as exc:
+                        self._mark_disconnected(f"lz4 decompress failed: {exc}")
+                        return None
+                    self.logger.debug(
+                        "LZ4 decompress transport payload user=%s compressed_length=%s decompressed_length=%s dictionary_size_before=%s",
+                        getattr(self, "current_username", ""),
+                        compressed_length,
+                        len(payload),
+                        dictionary_size,
+                    )
                 msg = msync_pb2.MSync()
                 msg.ParseFromString(payload)
                 return msg
@@ -250,10 +305,15 @@ class MsyncClient:
         provision.compress_type.append(msync_pb2.Provision.COMPRESS_NONE)
         provision.encrypt_type.append(msync_pb2.ENCRYPT_NONE)
         provision.device_uuid = self.device_uuid
-        provision.auth_token = ("{""token"": ""%s""}" % token).encode("utf-8")
+        provision.auth_token = ('{"token": "%s"}' % token).encode("utf-8")
         provision.password = password or ""
         provision.resource = self.client_resource
         provision.is_manual_login = True
+        ntp_key = getattr(self.options, "ntp_key", None)
+        if ntp_key not in (None, ""):
+            provision.ntp_key = str(ntp_key).encode("utf-8")
+        if getattr(self.options, "enable_lz4_compression", False):
+            provision.protocol_compress_type.append(msync_pb2.Provision.COMPRESS_LZ4)
 
         jid = jid_pb2.JID()
         jid.app_key = self.appkey
@@ -269,6 +329,54 @@ class MsyncClient:
         ms.payload = provision.SerializeToString()
         return ms
 
+    def _apply_lz4_negotiation(self, provision: msync_pb2.Provision) -> None:
+        self._lz4_encode_enabled = False
+        self._lz4_decode_enabled = False
+        self._lz4_negotiated = False
+        self._lz4_encoder.reset()
+        self._lz4_decoder.reset()
+
+        if self.transport_type == "websocket":
+            self.logger.debug("LZ4 negotiation ignored for websocket transport")
+            return
+
+        option_enabled = bool(getattr(self.options, "enable_lz4_compression", False))
+        types = list(getattr(provision, "protocol_compress_type", []))
+        selected_type = types[0] if types else None
+        has_lz4 = selected_type == msync_pb2.Provision.COMPRESS_LZ4
+        if not option_enabled or not has_lz4:
+            self.logger.debug(
+                "LZ4 negotiation disabled option_enabled=%s selected_type=%s",
+                option_enabled,
+                selected_type,
+            )
+            return
+
+        direction = (
+            provision.protocol_compress_direction
+            if provision.HasField("protocol_compress_direction")
+            else msync_pb2.Provision.ONLY_DOWN
+        )
+
+        if direction == msync_pb2.Provision.ONLY_UP:
+            self._lz4_encode_enabled = True
+        elif direction == msync_pb2.Provision.ONLY_DOWN:
+            self._lz4_decode_enabled = True
+        elif direction == msync_pb2.Provision.BI:
+            self._lz4_encode_enabled = True
+            self._lz4_decode_enabled = True
+        else:
+            self.logger.warning("LZ4 negotiation ignored unknown direction=%s", direction)
+            return
+
+        self._lz4_negotiated = True
+        self.logger.debug(
+            "LZ4 negotiation applied direction=%s encode=%s decode=%s",
+            msync_pb2.Provision.CompressDirection.Name(direction),
+            self._lz4_encode_enabled,
+            self._lz4_decode_enabled,
+        )
+
     def login(self, username: str, token: str, timeout: float = 10.0, password: str = "") -> bool:
         self.current_username = username
         self.last_login_error_code = None
@@ -280,33 +388,46 @@ class MsyncClient:
             msg = self._recv_packet(timeout=max(0.001, deadline - time.time()))
             if not msg:
                 continue
-            if msg.command == msync_pb2.MSync.PROVISION:
-                prov = msync_pb2.Provision()
-                prov.ParseFromString(msg.payload)
-                code = int(getattr(prov.status, "error_code", 1))
-                reason = str(getattr(prov.status, "reason", "") or "")
-                try:
-                    code_name = msync_pb2.Status.ErrorCode.Name(code)
-                except Exception:
-                    code_name = f"UNKNOWN_{code}"
+            if msg.command != msync_pb2.MSync.PROVISION:
+                continue
 
-                self.last_login_error_code = code
-                self.last_login_error_name = code_name
-                self.last_login_reason = reason
+            provision = msync_pb2.Provision()
+            provision.ParseFromString(msg.payload)
+            code = int(getattr(provision.status, "error_code", 1))
+            reason = str(getattr(provision.status, "reason", "") or "")
+            try:
+                code_name = msync_pb2.Status.ErrorCode.Name(code)
+            except Exception:
+                code_name = f"UNKNOWN_{code}"
 
-                ok = code == 0
-                self.is_logged_in = ok
-                if ok:
-                    self.logger.debug("LOGIN OK user=%s", username)
-                else:
-                    self.logger.warning(
-                        "LOGIN FAIL user=%s code=%s(%s) reason=%s",
-                        username,
-                        code,
-                        code_name,
-                        reason,
-                    )
-                return ok
+            self.last_login_error_code = code
+            self.last_login_error_name = code_name
+            self.last_login_reason = reason
+
+            ok = code == 0
+            self.is_logged_in = ok
+            if ok:
+                self.last_login_ntp_key = (
+                    provision.ntp_key.decode("utf-8", errors="ignore")
+                    if provision.HasField("ntp_key")
+                    else None
+                )
+                self._apply_lz4_negotiation(provision)
+                self.logger.debug(
+                    "LOGIN OK user=%s enable_lz4=%s ntp_key=%s",
+                    username,
+                    bool(getattr(self.options, "enable_lz4_compression", False)),
+                    self.last_login_ntp_key or "",
+                )
+            else:
+                self.logger.warning(
+                    "LOGIN FAIL user=%s code=%s(%s) reason=%s",
+                    username,
+                    code,
+                    code_name,
+                    reason,
+                )
+            return ok
         self.is_logged_in = False
         self.last_login_error_code = -1
         self.last_login_error_name = "TIMEOUT"
@@ -724,4 +845,3 @@ class MsyncClient:
                 self._emit_delivery(int(m.id), from_user, to_user, ts)
             except Exception:
                 continue
-

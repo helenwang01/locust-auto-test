@@ -135,6 +135,6 @@ locust -f loadtests/longconn/locustfile_chatroom_online.py --headless \
 分布式 K8s 压测建议：
 - 单个 Locust worker 进程通常难以把 4 核 Pod 吃满。
 - 如果目标是把单 Pod CPU 拉到更高利用率，优先在每个 worker Pod 内起多个 worker 进程，而不是只增加 Pod 数量。
-- `scripts/start_chatroom_pressure.sh` 默认支持每个 worker Pod 起 2 个进程，并自动把 master 的 `--expect-workers` 设为总进程数。
+- `scripts/start_chatroom_pressure.sh` 默认支持 4 个 worker Pod，每个 Pod 起 2 个进程，并自动把 master 的 `--expect-workers` 设为总进程数。
 - 示例：`scripts/start_chatroom_pressure.sh 30000 100 20m 60 500 2 5 4`
 - 压测结果与问题沉淀见 [record/](../record/README.md)

@@ -70,6 +70,9 @@ class ChatroomRestScenarioConfig:
     console_log: bool
     token_url: str
     token_headers: dict[str, str]
+    enable_lz4_compression: bool
+    msync_compress_algorimth: int
+    ntp_key: str
     chatroom_ids: tuple[str, ...]
     enable_receive_metrics: bool
     enable_ack_metrics: bool
@@ -144,6 +147,9 @@ def _client_options(cfg: ChatroomRestScenarioConfig) -> dict[str, object]:
         "debug_mode": cfg.debug,
         "enable_console_log": cfg.console_log,
         "websocket_path": cfg.path,
+        "enable_lz4_compression": cfg.enable_lz4_compression,
+        "msync_compress_algorimth": cfg.msync_compress_algorimth,
+        "ntp_key": cfg.ntp_key,
     }
 
 
@@ -219,6 +225,9 @@ def _load_runtime_scenario(environment) -> ChatroomRestScenarioConfig:
             console_log=lc.console_log,
             token_url=lc.token_url,
             token_headers=lc.token_headers,
+            enable_lz4_compression=lc.enable_lz4_compression,
+            msync_compress_algorimth=lc.msync_compress_algorimth,
+            ntp_key=lc.ntp_key,
             chatroom_ids=room_ids,
             enable_receive_metrics=enable_receive_metrics,
             enable_ack_metrics=enable_ack_metrics,
