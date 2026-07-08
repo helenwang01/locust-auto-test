@@ -138,3 +138,9 @@ locust -f loadtests/longconn/locustfile_chatroom_online.py --headless \
 - `scripts/start_chatroom_pressure.sh` 默认支持 4 个 worker Pod，每个 Pod 起 2 个进程，并自动把 master 的 `--expect-workers` 设为总进程数。
 - 示例：`scripts/start_chatroom_pressure.sh 30000 100 20m 60 500 2 5 4`
 - 压测结果与问题沉淀见 [record/](../record/README.md)
+
+### 聊天室文本消息 updated 脚本
+
+脚本：`loadtests/longconn/locustfile_chatroom_updated.py`
+
+独立启动/停止、CSV 报告、ACK 指标与指标口径见 [locustfile_chatroom_updated-README.md](locustfile_chatroom_updated-README.md)。

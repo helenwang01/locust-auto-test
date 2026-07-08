@@ -50,6 +50,7 @@ class DataSeedConfig:
     create_users_start: int
     create_users_end: int
     create_users_batch: int
+    create_users_concurrency: int
     friends_count: int
     friends_owner: str
     metadata_org: str
@@ -198,6 +199,10 @@ class LoadtestConfigCenter:
             create_users_start=self._require_int(self.seed.get("create_users_start"), "data_seed.create_users_start"),
             create_users_end=self._require_int(self.seed.get("create_users_end"), "data_seed.create_users_end"),
             create_users_batch=self._require_int(self.seed.get("create_users_batch"), "data_seed.create_users_batch"),
+            create_users_concurrency=self._require_int(
+                self.seed.get("create_users_concurrency", 5),
+                "data_seed.create_users_concurrency",
+            ),
             friends_count=self._require_int(self.seed.get("friends_count"), "data_seed.friends_count"),
             friends_owner=self._require_str(self.seed.get("friends_owner"), "data_seed.friends_owner"),
             metadata_org=self._require_str(self.seed.get("metadata_org"), "data_seed.metadata_org"),

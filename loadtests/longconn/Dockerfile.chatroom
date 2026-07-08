@@ -46,6 +46,7 @@ COPY apis /app/apis
 COPY config/config.yaml /app/config/config.yaml
 COPY loadtests /app/loadtests
 COPY pb /app/pb
+COPY scripts /app/scripts
 COPY utils /app/utils
 
 # 预留敏感配置挂载位；生产建议用 Secret 挂载覆盖该文件

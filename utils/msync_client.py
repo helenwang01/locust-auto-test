@@ -42,7 +42,7 @@ class MsyncClient:
     """
     Minimal msync client for single-chat load testing.
     - Transport: TCP (fixed32 length-prefix) or WebSocket (binary)
-    - Auth: PROVISION with token
+    - Auth: PROVISION with password
     - Chat: one-to-one only (MessageBody.Type.CHAT)
     - Metrics: server ACK and delivery latency callbacks
     """
@@ -297,7 +297,9 @@ class MsyncClient:
         self._send_packet(ms)
 
     # --------------- auth ---------------
-    def _build_login_msg(self, username: str, token: str, password: str = "") -> msync_pb2.MSync:
+    def _build_login_msg(self, username: str, password: str) -> msync_pb2.MSync:
+        if not password:
+            raise ValueError("password is required for password login")
         provision = msync_pb2.Provision()
         provision.os_type = getattr(self.options, "os_type", 1)
         provision.version = getattr(self.options, "sdk_version", "python")
@@ -305,8 +307,7 @@ class MsyncClient:
         provision.compress_type.append(msync_pb2.Provision.COMPRESS_NONE)
         provision.encrypt_type.append(msync_pb2.ENCRYPT_NONE)
         provision.device_uuid = self.device_uuid
-        provision.auth_token = ('{"token": "%s"}' % token).encode("utf-8")
-        provision.password = password or ""
+        provision.password = password
         provision.resource = self.client_resource
         provision.is_manual_login = True
         ntp_key = getattr(self.options, "ntp_key", None)
@@ -377,12 +378,12 @@ class MsyncClient:
             self._lz4_decode_enabled,
         )
 
-    def login(self, username: str, token: str, timeout: float = 10.0, password: str = "") -> bool:
+    def login(self, username: str, password: str, timeout: float = 10.0) -> bool:
         self.current_username = username
         self.last_login_error_code = None
         self.last_login_error_name = None
         self.last_login_reason = None
-        self._send_packet(self._build_login_msg(username, token, password=password))
+        self._send_packet(self._build_login_msg(username, password))
         deadline = time.time() + timeout
         while time.time() < deadline:
             msg = self._recv_packet(timeout=max(0.001, deadline - time.time()))

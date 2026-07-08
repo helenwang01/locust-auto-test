@@ -15,8 +15,6 @@ from typing import Optional, TypedDict
 
 from gevent import sleep as gevent_sleep
 from locust import User, events, task
-from locust.contrib.fasthttp import FastHttpSession
-from locust.event import EventHook
 
 ROOT = Path(__file__).resolve().parents[2]
 for p in (ROOT, ROOT / "src"):
@@ -24,7 +22,6 @@ for p in (ROOT, ROOT / "src"):
     if sp not in sys.path:
         sys.path.insert(0, sp)
 
-from apis.token_api import get_token as http_get_token
 from loadtests.common.config_center import LoadtestConfigCenter
 from loadtests.common.locust_runtime import (
     global_user_index_for_worker,
@@ -93,8 +90,6 @@ class ChatroomScenarioConfig:
     client_resource: str
     debug: bool
     console_log: bool
-    token_url: str
-    token_headers: dict[str, str]
     enable_lz4_compression: bool
     msync_compress_algorimth: int
     ntp_key: str
@@ -145,7 +140,6 @@ _ONLINE_USERS_SNAPSHOT: tuple[str, ...] = ()
 _ONLINE_USERS_LOCK = threading.Lock()
 _ONLINE_USERS_READY_REPORTED = False
 _ONLINE_USERS_READY_LOCK = threading.Lock()
-_CONNECT_RETRY_COOLDOWN_S = 1.0
 _SCENARIO_CACHE: ChatroomScenarioConfig | None = None
 _SCENARIO_CACHE_LOCK = threading.Lock()
 
@@ -154,14 +148,6 @@ def _fmt_user(prefix: str, idx: int, pad: int) -> str:
     if pad > 0:
         return f"{prefix}{idx:0{pad}d}"
     return f"{prefix}{idx}"
-
-
-def _mask_token(token: Optional[str]) -> str:
-    if not token:
-        return "<empty>"
-    if len(token) <= 12:
-        return f"{token[:2]}***{token[-2:]}(len={len(token)})"
-    return f"{token[:6]}...{token[-6:]}(len={len(token)})"
 
 
 def _refresh_online_users_snapshot_locked() -> None:
@@ -282,8 +268,6 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             client_resource=lc.client_resource,
             debug=lc.debug,
             console_log=lc.console_log,
-            token_url=lc.token_url,
-            token_headers=lc.token_headers,
             enable_lz4_compression=enable_lz4_compression,
             msync_compress_algorimth=lc.msync_compress_algorimth,
             ntp_key=lc.ntp_key,
@@ -344,12 +328,10 @@ class ChatroomOnlineUser(User):
         self.room_pos = ((self.user_idx - 1) % self.cfg.users_per_room) + 1
         self.is_sender = self.room_pos <= self.cfg.sender_per_room
 
-        self.token: Optional[str] = None
         self.client: Optional[MsyncClient] = None
         self.is_online = False
         self._last_online_users_report_second = -1
-        self._last_connect_error_at_mono = 0.0
-        self._connect_retry_cooldown_s = _CONNECT_RETRY_COOLDOWN_S * (0.8 + 0.4 * random.random())
+        self._connect_exhausted = False
         self._metric_q: queue.SimpleQueue[tuple[str, float, dict, Optional[Exception]]] = queue.SimpleQueue()
         self._send_seq = 0
         self._target_send_rps_reported = False
@@ -360,23 +342,6 @@ class ChatroomOnlineUser(User):
             sender=self.username,
             body=self.cfg.message,
         )
-
-    def _ensure_token(self) -> str:
-        if not hasattr(self, "_token_http_session"):
-            self._token_http_session = FastHttpSession(
-                base_url=None,
-                request_event=EventHook(),
-                user=None,
-                insecure=True,
-            )
-        self.token = http_get_token(
-            self.username,
-            self.secret,
-            url=self.cfg.token_url,
-            headers=self.cfg.token_headers,
-            session=self._token_http_session,
-        )
-        return self.token
 
     def _fire_event(self, name: str, exception: Optional[Exception] = None, response_time: float = 0.0, context=None):
         events.request.fire(
@@ -427,6 +392,7 @@ class ChatroomOnlineUser(User):
                 _ONLINE_USERS.discard(self.username)
                 _refresh_online_users_snapshot_locked()
             self.is_online = False
+            self._connect_exhausted = True
             self._send_enabled_at_mono = None
             self._next_send_at_mono = None
             self._enqueue_metric(
@@ -452,16 +418,8 @@ class ChatroomOnlineUser(User):
                 transport=conn["transport"],
                 use_ssl=conn["use_ssl"],
             )
-            connect_stage = "token"
-            token = self._ensure_token()
-            if not token:
-                raise ChatroomConnectError(connect_stage, f"failed to get token for {self.username}")
             connect_stage = "login"
-            ok = client.login(self.username, token, password=self.secret)
-            if not ok:
-                connect_stage = "login"
-                token = self._ensure_token()
-                ok = client.login(self.username, token, password=self.secret)
+            ok = client.login(self.username, self.secret)
             if not ok:
                 raise ChatroomConnectError(
                     connect_stage,
@@ -469,8 +427,7 @@ class ChatroomOnlineUser(User):
                         f"login failed for {self.username}; "
                         f"code={client.last_login_error_code}({client.last_login_error_name}); "
                         f"reason={client.last_login_reason}; "
-                        f"host={self.cfg.host}:{self.cfg.port}; mode={self.cfg.mode}; app_key={self.cfg.app_key}; "
-                        f"token_preview={_mask_token(token)}"
+                        f"host={self.cfg.host}:{self.cfg.port}; mode={self.cfg.mode}; app_key={self.cfg.app_key}"
                     ),
                 )
             connect_stage = "join_chatroom"
@@ -492,6 +449,7 @@ class ChatroomOnlineUser(User):
 
         self.client = client
         self.is_online = True
+        self._connect_exhausted = False
         self._next_send_at_mono = None
         if self.is_sender:
             self._send_enabled_at_mono = time.monotonic() + random.uniform(3.0, 5.0)
@@ -514,10 +472,6 @@ class ChatroomOnlineUser(User):
             self.client.disconnect()
         self.client = None
         self.is_online = False
-
-    def _can_retry_connect(self) -> bool:
-        now = time.monotonic()
-        return (now - self._last_connect_error_at_mono) >= self._connect_retry_cooldown_s
 
     def _report_online_users_metric(self) -> None:
         if self.user_idx != 1:
@@ -587,6 +541,7 @@ class ChatroomOnlineUser(User):
                 )
             self._connect()
         except Exception as exc:
+            self._connect_exhausted = True
             self._fire_event("connect_error", exception=exc, context={"user": self.username, "room_id": self.room_id})
 
     def on_stop(self):
@@ -599,17 +554,8 @@ class ChatroomOnlineUser(User):
         self._report_target_send_rps_once()
 
         if not self.is_online:
-            if not self._can_retry_connect():
-                gevent_sleep(0.05)
-                return
-            try:
-                self._connect()
-                self._last_connect_error_at_mono = 0.0
-            except Exception as exc:
-                self._last_connect_error_at_mono = time.monotonic()
-                self._fire_event("connect_error", exception=exc, context={"user": self.username, "room_id": self.room_id})
-                gevent_sleep(0.05)
-                return
+            gevent_sleep(0.05)
+            return
 
         if self.client is None:
             gevent_sleep(0.05)

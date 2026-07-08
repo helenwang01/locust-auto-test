@@ -3,7 +3,7 @@ set -euo pipefail
 
 NS="${NS:-shijiange-jmeter-qa}"
 MASTER_POD="${MASTER_POD:-shijian-jmeter-qa-sdb-64c-master-0}"
-WORKER_PODS=(${WORKER_PODS:-shijian-jmeter-qa-sdb-64c-worker-0 shijian-jmeter-qa-sdb-64c-worker-1 shijian-jmeter-qa-sdb-64c-worker-2 shijian-jmeter-qa-sdb-64c-worker-3})
+WORKER_POD_PREFIX="${WORKER_POD_PREFIX:-shijian-jmeter-qa-sdb-64c-worker}"
 LOCUSTFILE="${LOCUSTFILE:-loadtests/longconn/locustfile_chatroom_online.py}"
 MASTER_CMD="${MASTER_CMD:-locust -f ${LOCUSTFILE} --master --headless}"
 WORKER_CMD="${WORKER_CMD:-locust -f ${LOCUSTFILE} --worker --master-host=shijian-jmeter-qa-sdb-64c-master.shijiange-jmeter-qa.svc.cluster.local --master-port=5557}"
@@ -20,6 +20,24 @@ EXPECT_WORKERS="${8:-}"
 shift $(( $# >= 8 ? 8 : $# )) || true
 EXTRA_ARGS=("$@")
 
+build_worker_pods() {
+  local worker_pod_count="$1"
+  local pods=()
+
+  if [[ -n "${WORKER_PODS:-}" ]]; then
+    # shellcheck disable=SC2206
+    pods=(${WORKER_PODS})
+  else
+    local i=0
+    while [[ "$i" -lt "$worker_pod_count" ]]; do
+      pods+=("${WORKER_POD_PREFIX}-${i}")
+      i=$((i + 1))
+    done
+  fi
+
+  printf '%s\n' "${pods[@]}"
+}
+
 usage() {
   cat <<EOF
 Usage:
@@ -32,7 +50,8 @@ Examples:
 Environment:
   NS=${NS}
   MASTER_POD=${MASTER_POD}
-  WORKER_PODS=${WORKER_PODS[*]}
+  WORKER_PODS=${WORKER_PODS:-<auto: ${WORKER_POD_PREFIX}-0..N>}
+  WORKER_POD_PREFIX=${WORKER_POD_PREFIX}
   LOCUSTFILE=${LOCUSTFILE}
   MASTER_CMD=${MASTER_CMD}
   WORKER_CMD=${WORKER_CMD}
@@ -51,25 +70,51 @@ run_exec() {
   kubectl exec -n "$NS" "$pod" -- sh -lc "$*"
 }
 
-worker_pod_count=${#WORKER_PODS[@]}
-if [[ -z "${EXPECT_WORKERS}" ]]; then
-  EXPECT_WORKERS=$((worker_pod_count * WORKER_PROCESSES_PER_POD))
-fi
-if [[ "${EXPECT_WORKERS}" -lt 1 ]]; then
-  echo "[chatroom-run] expect_workers must be >= 1" >&2
-  exit 1
-fi
 if [[ "${WORKER_PROCESSES_PER_POD}" -lt 1 ]]; then
   echo "[chatroom-run] worker_processes_per_pod must be >= 1" >&2
   exit 1
 fi
 
+if [[ -z "${EXPECT_WORKERS}" ]]; then
+  if [[ -z "${WORKER_PODS:-}" ]]; then
+    echo "[chatroom-run] expect_workers is required when WORKER_PODS is not set" >&2
+    exit 1
+  fi
+  # shellcheck disable=SC2206
+  worker_pods_from_env=(${WORKER_PODS})
+  worker_pod_count=${#worker_pods_from_env[@]}
+  EXPECT_WORKERS=$((worker_pod_count * WORKER_PROCESSES_PER_POD))
+else
+  if (( EXPECT_WORKERS % WORKER_PROCESSES_PER_POD != 0 )); then
+    echo "[chatroom-run] expect_workers (${EXPECT_WORKERS}) must be divisible by worker_processes_per_pod (${WORKER_PROCESSES_PER_POD}) when auto-building worker pods" >&2
+    exit 1
+  fi
+  worker_pod_count=$((EXPECT_WORKERS / WORKER_PROCESSES_PER_POD))
+fi
+if [[ "${EXPECT_WORKERS}" -lt 1 ]]; then
+  echo "[chatroom-run] expect_workers must be >= 1" >&2
+  exit 1
+fi
+
+WORKER_POD_LIST=()
+while IFS= read -r pod; do
+  WORKER_POD_LIST+=("$pod")
+done < <(build_worker_pods "$worker_pod_count")
+if [[ "${#WORKER_POD_LIST[@]}" -lt 1 ]]; then
+  echo "[chatroom-run] worker pod list is empty" >&2
+  exit 1
+fi
+if (( ${#WORKER_POD_LIST[@]} * WORKER_PROCESSES_PER_POD != EXPECT_WORKERS )); then
+  echo "[chatroom-run] worker pod count (${#WORKER_POD_LIST[@]}) * worker_processes_per_pod (${WORKER_PROCESSES_PER_POD}) must equal expect_workers (${EXPECT_WORKERS})" >&2
+  exit 1
+fi
+
 echo "[chatroom-run] master=${MASTER_POD}"
-echo "[chatroom-run] workers=${WORKER_PODS[*]}"
-echo "[chatroom-run] users=${USERS} spawn_rate=${SPAWN_RATE} run_time=${RUN_TIME} rooms=${ROOM_COUNT} users_per_room=${USERS_PER_ROOM} sender_per_room=${SENDER_PER_ROOM} room_msg_rps=${ROOM_MSG_RPS} expect_workers=${EXPECT_WORKERS} worker_processes_per_pod=${WORKER_PROCESSES_PER_POD}"
+echo "[chatroom-run] workers=${WORKER_POD_LIST[*]}"
+echo "[chatroom-run] users=${USERS} spawn_rate=${SPAWN_RATE} run_time=${RUN_TIME} rooms=${ROOM_COUNT} users_per_room=${USERS_PER_ROOM} sender_per_room=${SENDER_PER_ROOM} room_msg_rps=${ROOM_MSG_RPS} expect_workers=${EXPECT_WORKERS} worker_processes_per_pod=${WORKER_PROCESSES_PER_POD} worker_pods=${#WORKER_POD_LIST[@]}"
 
 worker_pids=()
-for pod in "${WORKER_PODS[@]}"; do
+for pod in "${WORKER_POD_LIST[@]}"; do
   run_exec "$pod" "
     i=1
     while [ \"\$i\" -le \"${WORKER_PROCESSES_PER_POD}\" ]; do

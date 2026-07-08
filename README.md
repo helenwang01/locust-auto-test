@@ -37,6 +37,7 @@ locust -f loadtests/longconn/locustfile_singlechat_online.py --headless -u 20 -r
 
 5. 长连接聊天室压测
 - 推荐使用 `scripts/start_chatroom_pressure.sh` 启动分布式压测。
+- 聊天室文本消息 updated 脚本见 [locustfile_chatroom_updated-README.md](loadtests/locustfile_chatroom_updated-README.md)。
 - 该脚本默认支持每个 worker Pod 起多个 worker 进程，适合把单 Pod CPU 推到更高利用率。
 - 压测记录、问题记录与代码改动记录统一放在 [record/](./record/README.md)。
 

@@ -21,7 +21,6 @@ for p in (ROOT, ROOT / "src"):
     if sp not in sys.path:
         sys.path.insert(0, sp)
 
-from apis.token_api import get_token as http_get_token
 from loadtests.common.config_center import LoadtestConfigCenter
 from loadtests.common.locust_runtime import (
     global_user_index_for_worker,
@@ -68,8 +67,6 @@ class ChatroomRestScenarioConfig:
     client_resource: str
     debug: bool
     console_log: bool
-    token_url: str
-    token_headers: dict[str, str]
     enable_lz4_compression: bool
     msync_compress_algorimth: int
     ntp_key: str
@@ -102,14 +99,6 @@ def _fmt_user(prefix: str, idx: int, pad: int) -> str:
     if pad > 0:
         return f"{prefix}{idx:0{pad}d}"
     return f"{prefix}{idx}"
-
-
-def _mask_token(token: Optional[str]) -> str:
-    if not token:
-        return "<empty>"
-    if len(token) <= 12:
-        return f"{token[:2]}***{token[-2:]}(len={len(token)})"
-    return f"{token[:6]}...{token[-6:]}(len={len(token)})"
 
 
 def _refresh_online_users_snapshot_locked() -> None:
@@ -223,8 +212,6 @@ def _load_runtime_scenario(environment) -> ChatroomRestScenarioConfig:
             client_resource=lc.client_resource,
             debug=lc.debug,
             console_log=lc.console_log,
-            token_url=lc.token_url,
-            token_headers=lc.token_headers,
             enable_lz4_compression=lc.enable_lz4_compression,
             msync_compress_algorimth=lc.msync_compress_algorimth,
             ntp_key=lc.ntp_key,
@@ -303,7 +290,6 @@ class ChatroomRestOnlineUser(User):
         self.room_pos = ((self.user_idx - 1) % self.cfg.users_per_room) + 1
         self.is_sender = self.room_pos <= self.cfg.sender_per_room
 
-        self.token: Optional[str] = None
         self.client: Optional[MsyncClient] = None
         self.is_online = False
         self._last_online_users_report_second = -1
@@ -313,15 +299,6 @@ class ChatroomRestOnlineUser(User):
         self._target_send_rps_reported = False
         self._next_send_at_mono: Optional[float] = None
         self.rest_client = RestClient.from_config(_CENTER.cfg)
-
-    def _ensure_token(self) -> str:
-        self.token = http_get_token(
-            self.username,
-            self.secret,
-            url=self.cfg.token_url,
-            headers=self.cfg.token_headers,
-        )
-        return self.token
 
     def _fire_event(self, name: str, exception: Optional[Exception] = None, response_time: float = 0.0, context=None):
         events.request.fire(
@@ -375,20 +352,13 @@ class ChatroomRestOnlineUser(User):
                 transport=conn["transport"],
                 use_ssl=conn["use_ssl"],
             )
-            token = self._ensure_token()
-            if not token:
-                raise RuntimeError(f"failed to get token for {self.username}")
-            ok = client.login(self.username, token, password=self.secret)
-            if not ok:
-                token = self._ensure_token()
-                ok = client.login(self.username, token, password=self.secret)
+            ok = client.login(self.username, self.secret)
             if not ok:
                 raise RuntimeError(
                     f"login failed for {self.username}; "
                     f"code={client.last_login_error_code}({client.last_login_error_name}); "
                     f"reason={client.last_login_reason}; "
-                    f"host={self.cfg.host}:{self.cfg.port}; mode={self.cfg.mode}; app_key={self.cfg.app_key}; "
-                    f"token_preview={_mask_token(token)}"
+                    f"host={self.cfg.host}:{self.cfg.port}; mode={self.cfg.mode}; app_key={self.cfg.app_key}"
                 )
             if not client.join_chatroom(self.room_id):
                 raise RuntimeError(
@@ -499,7 +469,7 @@ class ChatroomRestOnlineUser(User):
                 self._fire_event("connect_error", exception=exc, context={"user": self.username, "room_id": self.room_id})
                 return
 
-        if self.client is None or self.token is None:
+        if self.client is None:
             return
 
         if not self._all_joined():

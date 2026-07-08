@@ -19,7 +19,6 @@ for p in (ROOT, ROOT / "src"):
     if sp not in sys.path:
         sys.path.insert(0, sp)
 
-from apis.token_api import get_token as http_get_token
 from loadtests.common.config_center import LoadtestConfigCenter
 from loadtests.common.locust_runtime import require_cli_num_users
 from utils.msync_client import MsyncClient
@@ -44,8 +43,6 @@ class TcpSingleChatConfig:
     client_resource: str
     debug: bool
     console_log: bool
-    token_url: str
-    token_headers: dict[str, str]
     enable_lz4_compression: bool
     msync_compress_algorimth: int
     ntp_key: str
@@ -75,8 +72,6 @@ def _load_scenario() -> TcpSingleChatConfig:
         client_resource=lc.client_resource,
         debug=lc.debug,
         console_log=lc.console_log,
-        token_url=lc.token_url,
-        token_headers=lc.token_headers,
         enable_lz4_compression=lc.enable_lz4_compression,
         msync_compress_algorimth=lc.msync_compress_algorimth,
         ntp_key=lc.ntp_key,
@@ -89,14 +84,6 @@ _ONLINE_USERS: set[str] = set()
 _ONLINE_USERS_SNAPSHOT: tuple[str, ...] = ()
 _ONLINE_USERS_LOCK = threading.Lock()
 _CONNECT_RETRY_COOLDOWN_S = 1.0
-
-
-def _mask_token(token: Optional[str]) -> str:
-    if not token:
-        return "<empty>"
-    if len(token) <= 12:
-        return f"{token[:2]}***{token[-2:]}(len={len(token)})"
-    return f"{token[:6]}...{token[-6:]}(len={len(token)})"
 
 
 def _fmt_user(prefix: str, idx: int, pad: int) -> str:
@@ -160,26 +147,12 @@ class TcpSingleChatUser(User):
         self.username = _fmt_user(SCENARIO.user_prefix, self.user_idx, SCENARIO.pad)
         self.peer = _fmt_user(SCENARIO.user_prefix, next_idx, SCENARIO.pad)
         self.secret = SCENARIO.password
-        self.token: Optional[str] = None
         self.client: Optional[MsyncClient] = None
         self.is_online = False
         self._last_online_users_report_second = -1
         self._last_connect_error_at_mono = 0.0
         self._connect_retry_cooldown_s = _CONNECT_RETRY_COOLDOWN_S * (0.8 + 0.4 * random.random())
         self._metric_q: queue.SimpleQueue[tuple[str, float, dict, Optional[Exception]]] = queue.SimpleQueue()
-
-    def _ensure_token(self, force_refresh: bool = False) -> str:
-        print(
-            f"[token-debug] url={SCENARIO.token_url} "
-            f"username={self.username} force_refresh={force_refresh}"
-        )
-        self.token = http_get_token(
-            self.username,
-            self.secret,
-            url=SCENARIO.token_url,
-            headers=SCENARIO.token_headers,
-        )
-        return self.token
 
     def _fire_event(self, name: str, exception: Optional[Exception] = None, response_time: float = 0.0, context=None):
         events.request.fire(
@@ -230,20 +203,13 @@ class TcpSingleChatUser(User):
                 transport=conn["transport"],
                 use_ssl=conn["use_ssl"],
             )
-            token = self._ensure_token()
-            if not token:
-                raise RuntimeError(f"failed to get token for {self.username}")
-            ok = client.login(self.username, token, password=self.secret)
-            if not ok:
-                token = self._ensure_token(force_refresh=True)
-                ok = client.login(self.username, token, password=self.secret)
+            ok = client.login(self.username, self.secret)
             if not ok:
                 raise RuntimeError(
                     f"login failed for {self.username}; "
                     f"code={client.last_login_error_code}({client.last_login_error_name}); "
                     f"reason={client.last_login_reason}; "
-                    f"host={SCENARIO.host}:{SCENARIO.port}; mode=tcp; app_key={SCENARIO.app_key}; "
-                    f"token_preview={_mask_token(token)}"
+                    f"host={SCENARIO.host}:{SCENARIO.port}; mode=tcp; app_key={SCENARIO.app_key}"
                 )
             client.start_receiving(lambda _msg: None)
         except Exception:
