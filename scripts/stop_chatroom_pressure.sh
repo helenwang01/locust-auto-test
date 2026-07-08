@@ -4,7 +4,7 @@ set -euo pipefail
 NS="${NS:-shijiange-jmeter-qa}"
 MASTER_POD="${MASTER_POD:-shijian-jmeter-qa-sdb-64c-master-0}"
 WORKER_POD_PREFIX="${WORKER_POD_PREFIX:-shijian-jmeter-qa-sdb-64c-worker}"
-WORKER_PROCESSES_PER_POD="${WORKER_PROCESSES_PER_POD:-2}"
+WORKER_PROCESSES_PER_POD="${WORKER_PROCESSES_PER_POD:-4}"
 EXPECT_WORKERS="${1:-${EXPECT_WORKERS:-}}"
 LOCUSTFILE="${LOCUSTFILE:-loadtests/longconn/locustfile_chatroom_online.py}"
 
@@ -80,7 +80,12 @@ fi
 stop_pod() {
   local pod="$1"
   echo "[chatroom-stop] killing locust in ${pod}"
-  kubectl exec -n "$NS" "$pod" -- sh -lc "pkill -9 -f 'locust.*${LOCUSTFILE}' || pkill -9 -f 'locust.*locustfile_chatroom_online.py' || pkill -9 -f '^locust$' || true" || true
+  kubectl exec -n "$NS" "$pod" -- sh -lc "
+    pkill -9 -f '[l]ocust.*${LOCUSTFILE}' || true
+    pkill -9 -f '[l]ocust.*locustfile_chatroom_online.py' || true
+    pkill -9 -f '[l]ocust.*--worker' || true
+    pkill -9 -f '[l]ocust.*--master' || true
+  " || true
 }
 
 echo "[chatroom-stop] master=${MASTER_POD}"

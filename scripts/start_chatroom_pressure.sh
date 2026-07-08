@@ -7,7 +7,7 @@ WORKER_POD_PREFIX="${WORKER_POD_PREFIX:-shijian-jmeter-qa-sdb-64c-worker}"
 LOCUSTFILE="${LOCUSTFILE:-loadtests/longconn/locustfile_chatroom_online.py}"
 MASTER_CMD="${MASTER_CMD:-locust -f ${LOCUSTFILE} --master --headless}"
 WORKER_CMD="${WORKER_CMD:-locust -f ${LOCUSTFILE} --worker --master-host=shijian-jmeter-qa-sdb-64c-master.shijiange-jmeter-qa.svc.cluster.local --master-port=5557}"
-WORKER_PROCESSES_PER_POD="${WORKER_PROCESSES_PER_POD:-2}"
+WORKER_PROCESSES_PER_POD="${WORKER_PROCESSES_PER_POD:-4}"
 
 USERS="${1:-30000}"
 SPAWN_RATE="${2:-100}"
@@ -70,6 +70,17 @@ run_exec() {
   kubectl exec -n "$NS" "$pod" -- sh -lc "$*"
 }
 
+assert_no_existing_locust() {
+  local pod="$1"
+  local count
+  count="$(kubectl exec -n "$NS" "$pod" -- sh -lc "ps -ef | grep '[l]ocust' | grep '/usr/local/bin/locust' | wc -l")"
+  if [[ "$count" -gt 0 ]]; then
+    echo "[chatroom-run] existing locust process found in ${pod}; stop it before starting a new run" >&2
+    kubectl exec -n "$NS" "$pod" -- sh -lc "ps -ef | grep '[l]ocust' | grep '/usr/local/bin/locust'" >&2 || true
+    exit 1
+  fi
+}
+
 if [[ "${WORKER_PROCESSES_PER_POD}" -lt 1 ]]; then
   echo "[chatroom-run] worker_processes_per_pod must be >= 1" >&2
   exit 1
@@ -112,6 +123,11 @@ fi
 echo "[chatroom-run] master=${MASTER_POD}"
 echo "[chatroom-run] workers=${WORKER_POD_LIST[*]}"
 echo "[chatroom-run] users=${USERS} spawn_rate=${SPAWN_RATE} run_time=${RUN_TIME} rooms=${ROOM_COUNT} users_per_room=${USERS_PER_ROOM} sender_per_room=${SENDER_PER_ROOM} room_msg_rps=${ROOM_MSG_RPS} expect_workers=${EXPECT_WORKERS} worker_processes_per_pod=${WORKER_PROCESSES_PER_POD} worker_pods=${#WORKER_POD_LIST[@]}"
+
+assert_no_existing_locust "$MASTER_POD"
+for pod in "${WORKER_POD_LIST[@]}"; do
+  assert_no_existing_locust "$pod"
+done
 
 worker_pids=()
 for pod in "${WORKER_POD_LIST[@]}"; do
