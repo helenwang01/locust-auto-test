@@ -133,11 +133,54 @@ locust -f loadtests/longconn/locustfile_chatroom_online.py --headless \
   - 例如 `room_id=room_1`、`room_count=20` -> `room_1..room_20`
 
 分布式 K8s 压测建议：
-- 单个 Locust worker 进程通常难以把 4 核 Pod 吃满。
-- 如果目标是把单 Pod CPU 拉到更高利用率，优先在每个 worker Pod 内起多个 worker 进程，而不是只增加 Pod 数量。
-- `scripts/start_chatroom_pressure.sh` 默认支持 4 个 worker Pod，每个 Pod 起 2 个进程，并自动把 master 的 `--expect-workers` 设为总进程数。
-- 示例：`scripts/start_chatroom_pressure.sh 30000 100 20m 60 500 2 5 4`
+- `scripts/start_chatroom_pressure.sh` 默认使用 `loadtests/longconn/locustfile_chatroom_online.py`。
+- `WORKER_PROCESSES_PER_POD` 控制每个 worker Pod 内启动多少个 Locust worker 进程。
+- `EXPECT_WORKERS` 是 master 等待接入的 worker 进程总数；脚本按 `EXPECT_WORKERS / WORKER_PROCESSES_PER_POD` 自动选择 `worker-0..N`。
 - 压测结果与问题沉淀见 [record/](../record/README.md)
+
+启动脚本参数顺序：
+
+```text
+scripts/start_chatroom_pressure.sh USERS SPAWN_RATE RUN_TIME ROOM_COUNT USERS_PER_ROOM SENDER_PER_ROOM ROOM_MSG_RPS EXPECT_WORKERS
+```
+
+参数说明：
+
+| 参数 | 含义 |
+|---|---|
+| `USERS` | Locust 总虚拟用户数，即目标在线连接数 |
+| `SPAWN_RATE` | 每秒启动的用户数 |
+| `RUN_TIME` | 压测持续时间，例如 `20m` |
+| `ROOM_COUNT` | 聊天室数量 |
+| `USERS_PER_ROOM` | 每个聊天室配置的在线用户数 |
+| `SENDER_PER_ROOM` | 每个聊天室中作为发送者的用户数 |
+| `ROOM_MSG_RPS` | 每个聊天室目标发送速率，单位为条/秒 |
+| `EXPECT_WORKERS` | master 期望接入的 Locust worker 进程总数 |
+
+示例：
+
+```bash
+WORKER_PROCESSES_PER_POD=4 \
+  scripts/start_chatroom_pressure.sh 3000 100 20m 1 300 2 5 24
+```
+
+这个示例表示：
+- 目标启动 `3000` 个虚拟用户，每秒拉起 `100` 个，运行 `20m`。
+- 配置 `1` 个聊天室，每个聊天室 `300` 个用户，其中 `2` 个发送者。
+- 每个聊天室目标发送速率是 `5` 条/秒。
+- master 等待 `24` 个 worker 进程；每个 worker Pod 起 `4` 个进程，所以会使用 `6` 个 worker Pod。
+- 注意 `USERS` 通常应小于等于 `ROOM_COUNT * USERS_PER_ROOM`，否则用户池配置和目标在线用户数不一致。
+
+停止同一组压测进程：
+
+```bash
+WORKER_PROCESSES_PER_POD=4 \
+  scripts/stop_chatroom_pressure.sh 24
+```
+
+停止脚本参数说明：
+- `24` 是本次启动时的 `EXPECT_WORKERS`。
+- `WORKER_PROCESSES_PER_POD=4` 必须和启动时保持一致；脚本会按 `24 / 4 = 6` 自动停止 `worker-0..worker-5` 和 master 上的 Locust 进程。
 
 ### 聊天室文本消息 updated 脚本
 
