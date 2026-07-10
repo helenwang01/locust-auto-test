@@ -147,7 +147,7 @@ def test_create_chatrooms_for_loadtest(config_center, data_seed_config, rest_cli
         data_seed_config.user_prefix, 1, data_seed_config.user_pad
     )
     timeout = data_seed_config.user_timeout_s
-    max_users = 10000
+    max_users = 1200000
 
     print(f"[create-chatrooms] target_count={len(room_ids)}, owner={owner}, room_id_start={room_ids[0]}")
 

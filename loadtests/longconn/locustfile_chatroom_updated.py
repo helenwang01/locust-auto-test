@@ -548,7 +548,28 @@ class ChatroomOnlineUser(User):
             ring_total=self._ring_total,
             worker_index=self.worker_index,
             worker_count=self.worker_count,
+            allow_surplus=True,
         )
+        self.is_surplus_user = self.user_idx is None
+        if self.is_surplus_user:
+            self.username = ""
+            self.secret = ""
+            self.room_id = ""
+            self.room_pos = 0
+            self.sender_rank = 0
+            self.is_sender = False
+            self.client = None
+            self.is_online = False
+            self._last_online_users_report_second = -1
+            self._last_connect_error_at_mono = 0.0
+            self._connect_retry_cooldown_s = 0.0
+            self._metric_q = queue.SimpleQueue()
+            self._send_seq = 0
+            self._target_send_rps_reported = True
+            self._next_send_at_mono = None
+            self._send_enabled_at_mono = None
+            self._connect_exhausted = True
+            return
         self.username = _fmt_user(self.cfg.user_prefix, self.user_idx, self.cfg.pad)
         self.secret = self.cfg.password
 
@@ -763,6 +784,8 @@ class ChatroomOnlineUser(User):
         return f"{self.cfg.message}{meta}"
 
     def on_start(self):
+        if self.is_surplus_user:
+            return
         try:
             if self.user_idx <= min(5, self._ring_total):
                 print(
@@ -787,6 +810,9 @@ class ChatroomOnlineUser(User):
 
     @task
     def chatroom_send_once(self):
+        if self.is_surplus_user:
+            gevent_sleep(60.0)
+            return
         self._flush_metric_queue()
         self._report_online_users_metric()
         self._report_target_send_rps_once()

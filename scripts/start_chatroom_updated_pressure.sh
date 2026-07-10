@@ -133,6 +133,11 @@ if (( ${#WORKER_POD_LIST[@]} * WORKER_PROCESSES_PER_POD != EXPECT_WORKERS )); th
   exit 1
 fi
 
+LOCUST_USERS="${USERS}"
+if (( USERS % EXPECT_WORKERS != 0 )); then
+  LOCUST_USERS=$(( ((USERS + EXPECT_WORKERS - 1) / EXPECT_WORKERS) * EXPECT_WORKERS ))
+fi
+
 RUNTIME_ARGS=()
 if is_enabled "$ENABLE_ACK_METRICS"; then
   RUNTIME_ARGS+=("--enable-ack-metrics")
@@ -144,6 +149,13 @@ RUNTIME_ARGS+=("--chatroom-send-schedule" "${CHATROOM_SEND_SCHEDULE}")
 RUNTIME_ARGS+=("--sender-message-interval-s" "${SENDER_MESSAGE_INTERVAL_S}")
 RUNTIME_ARGS+=("--chatroom-message-kb" "${CHATROOM_MESSAGE_KB}")
 
+SCENE_ARGS=(
+  "--room-count" "${ROOM_COUNT}"
+  "--users-per-room" "${USERS_PER_ROOM}"
+  "--sender-per-room" "${SENDER_PER_ROOM}"
+  "--room-msg-rps" "${ROOM_MSG_RPS}"
+)
+
 CSV_ARGS=("--csv" "$CSV_PREFIX")
 if is_enabled "$CSV_FULL_HISTORY"; then
   CSV_ARGS+=("--csv-full-history")
@@ -153,6 +165,9 @@ CSV_DIR="$(dirname "$CSV_PREFIX")"
 echo "[chatroom-updated-run] master=${MASTER_POD}"
 echo "[chatroom-updated-run] workers=${WORKER_POD_LIST[*]}"
 echo "[chatroom-updated-run] users=${USERS} spawn_rate=${SPAWN_RATE} run_time=${RUN_TIME} rooms=${ROOM_COUNT} users_per_room=${USERS_PER_ROOM} sender_per_room=${SENDER_PER_ROOM} room_msg_rps=${ROOM_MSG_RPS} expect_workers=${EXPECT_WORKERS} worker_processes_per_pod=${WORKER_PROCESSES_PER_POD} worker_pods=${#WORKER_POD_LIST[@]}"
+if [[ "${LOCUST_USERS}" != "${USERS}" ]]; then
+  echo "[chatroom-updated-run] locust_users=${LOCUST_USERS} effective_users=${USERS} surplus_users=$((LOCUST_USERS - USERS))"
+fi
 echo "[chatroom-updated-run] locustfile=${LOCUSTFILE} csv_prefix=${CSV_PREFIX} ack_metrics=${ENABLE_ACK_METRICS} receive_metrics=${ENABLE_RECEIVE_METRICS} send_schedule=${CHATROOM_SEND_SCHEDULE} sender_interval_s=${SENDER_MESSAGE_INTERVAL_S} message_kb=${CHATROOM_MESSAGE_KB}"
 
 worker_pids=()
@@ -162,6 +177,7 @@ for pod in "${WORKER_POD_LIST[@]}"; do
     while [ \"\$i\" -le \"${WORKER_PROCESSES_PER_POD}\" ]; do
       nohup ${WORKER_CMD} \
         --worker-count ${EXPECT_WORKERS} \
+        ${SCENE_ARGS[*]} \
         ${RUNTIME_ARGS[*]:-} \
         > /tmp/chatroom-updated-worker-\$(hostname)-\${i}.log 2>&1 < /dev/null &
       i=\$((i + 1))
@@ -177,13 +193,10 @@ run_exec "$MASTER_POD" "
   nohup ${MASTER_CMD} \
     --expect-workers ${EXPECT_WORKERS} \
     --worker-count ${EXPECT_WORKERS} \
-    -u ${USERS} \
+    -u ${LOCUST_USERS} \
     -r ${SPAWN_RATE} \
     -t ${RUN_TIME} \
-    --room-count ${ROOM_COUNT} \
-    --users-per-room ${USERS_PER_ROOM} \
-    --sender-per-room ${SENDER_PER_ROOM} \
-    --room-msg-rps ${ROOM_MSG_RPS} \
+    ${SCENE_ARGS[*]} \
     ${RUNTIME_ARGS[*]:-} \
     ${CSV_ARGS[*]} \
     ${EXTRA_ARGS[*]:-} \

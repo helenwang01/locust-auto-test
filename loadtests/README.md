@@ -160,27 +160,27 @@ scripts/start_chatroom_pressure.sh USERS SPAWN_RATE RUN_TIME ROOM_COUNT USERS_PE
 示例：
 
 ```bash
-WORKER_PROCESSES_PER_POD=4 \
-  scripts/start_chatroom_pressure.sh 3000 100 20m 1 300 2 5 24
+WORKER_PROCESSES_PER_POD=3 \
+  scripts/start_chatroom_pressure.sh 3000 100 20m 1 300 2 5 18
 ```
 
 这个示例表示：
 - 目标启动 `3000` 个虚拟用户，每秒拉起 `100` 个，运行 `20m`。
 - 配置 `1` 个聊天室，每个聊天室 `300` 个用户，其中 `2` 个发送者。
 - 每个聊天室目标发送速率是 `5` 条/秒。
-- master 等待 `24` 个 worker 进程；每个 worker Pod 起 `4` 个进程，所以会使用 `6` 个 worker Pod。
+- master 等待 `18` 个 worker 进程；每个 worker Pod 起 `3` 个进程，所以会使用 `6` 个 worker Pod。
 - 注意 `USERS` 通常应小于等于 `ROOM_COUNT * USERS_PER_ROOM`，否则用户池配置和目标在线用户数不一致。
 
 停止同一组压测进程：
 
 ```bash
-WORKER_PROCESSES_PER_POD=4 \
-  scripts/stop_chatroom_pressure.sh 24
+WORKER_PROCESSES_PER_POD=3 \
+  scripts/stop_chatroom_pressure.sh 18
 ```
 
 停止脚本参数说明：
-- `24` 是本次启动时的 `EXPECT_WORKERS`。
-- `WORKER_PROCESSES_PER_POD=4` 必须和启动时保持一致；脚本会按 `24 / 4 = 6` 自动停止 `worker-0..worker-5` 和 master 上的 Locust 进程。
+- `18` 是本次启动时的 `EXPECT_WORKERS`。
+- `WORKER_PROCESSES_PER_POD=3` 必须和启动时保持一致；脚本会按 `18 / 3 = 6` 自动停止 `worker-0..worker-5` 和 master 上的 Locust 进程。
 
 ### 聊天室文本消息 updated 脚本
 

@@ -90,8 +90,20 @@ def _worker_index_remap() -> dict[int, int]:
     return remap
 
 
-def global_user_index_for_worker(raw_idx: int, *, ring_total: int, worker_index: int, worker_count: int) -> int:
-    """Map a per-worker Locust user counter to a unique 1-based global user index."""
+def global_user_index_for_worker(
+    raw_idx: int,
+    *,
+    ring_total: int,
+    worker_index: int,
+    worker_count: int,
+    allow_surplus: bool = False,
+) -> int | None:
+    """Map a per-worker Locust user counter to a unique 1-based global user index.
+
+    When Locust distributes a target count that is not divisible by worker_count,
+    some workers may receive one surplus local user. Returning None lets load
+    scripts keep that Locust user idle instead of creating user_idx > ring_total.
+    """
     if raw_idx < 1:
         raise ValueError("raw_idx must be >= 1")
     if ring_total < 1:
@@ -99,4 +111,13 @@ def global_user_index_for_worker(raw_idx: int, *, ring_total: int, worker_index:
     if worker_count < 1:
         raise ValueError("worker_count must be >= 1")
     normalized_worker_index = worker_index % worker_count
-    return (((raw_idx - 1) * worker_count + normalized_worker_index) % ring_total) + 1
+    user_idx = ((raw_idx - 1) * worker_count + normalized_worker_index) + 1
+    if user_idx > ring_total:
+        if allow_surplus:
+            return None
+        raise ValueError(
+            "distributed user index exceeds configured user pool: "
+            f"user_idx={user_idx}, ring_total={ring_total}, raw_idx={raw_idx}, "
+            f"worker_index={worker_index}, worker_count={worker_count}"
+        )
+    return user_idx
