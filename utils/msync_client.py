@@ -235,21 +235,9 @@ class MsyncClient:
                         f"tcp peer closed while reading frame payload: expected={length}, got={len(payload)}"
                     )
                     return None
-                if self._lz4_decode_enabled:
-                    compressed_length = len(payload)
-                    dictionary_size = self._lz4_decoder.dictionary_size
-                    try:
-                        payload = self._lz4_decoder.decompress(payload)
-                    except Lz4FrameError as exc:
-                        self._mark_disconnected(f"lz4 decompress failed: {exc}")
-                        return None
-                    self.logger.debug(
-                        "LZ4 decompress transport payload user=%s compressed_length=%s decompressed_length=%s dictionary_size_before=%s",
-                        getattr(self, "current_username", ""),
-                        compressed_length,
-                        len(payload),
-                        dictionary_size,
-                    )
+                payload = self._decode_transport_payload(payload)
+                if payload is None:
+                    return None
                 msg = msync_pb2.MSync()
                 msg.ParseFromString(payload)
                 return msg
@@ -261,8 +249,11 @@ class MsyncClient:
                 if not data:
                     self._mark_disconnected("websocket peer closed")
                     return None
+                payload = self._decode_transport_payload(data if isinstance(data, bytes) else data.encode("utf-8"))
+                if payload is None:
+                    return None
                 msg = msync_pb2.MSync()
-                msg.ParseFromString(data)
+                msg.ParseFromString(payload)
                 return msg
         except (socket.timeout, TimeoutError, WebSocketTimeoutException):
             return None
@@ -282,6 +273,26 @@ class MsyncClient:
                 break
             buf.extend(chunk)
         return bytes(buf)
+
+    def _decode_transport_payload(self, payload: bytes) -> Optional[bytes]:
+        if not self._lz4_decode_enabled:
+            return payload
+        compressed_length = len(payload)
+        dictionary_size = self._lz4_decoder.dictionary_size
+        try:
+            decoded = self._lz4_decoder.decompress(payload)
+        except Lz4FrameError as exc:
+            self._mark_disconnected(f"lz4 decompress failed: {exc}")
+            return None
+        self.logger.debug(
+            "LZ4 decompress transport payload user=%s original_transport=%s compressed_length=%s decompressed_length=%s dictionary_size_before=%s",
+            getattr(self, "current_username", ""),
+            self.transport_type or "",
+            compressed_length,
+            len(decoded),
+            dictionary_size,
+        )
+        return decoded
 
     def _send_sync_ul(self, queue_jid: jid_pb2.JID, key: int = 0):
         sync_ul = msync_pb2.CommSyncUL()
@@ -336,10 +347,6 @@ class MsyncClient:
         self._lz4_negotiated = False
         self._lz4_encoder.reset()
         self._lz4_decoder.reset()
-
-        if self.transport_type == "websocket":
-            self.logger.debug("LZ4 negotiation ignored for websocket transport")
-            return
 
         option_enabled = bool(getattr(self.options, "enable_lz4_compression", False))
         types = list(getattr(provision, "protocol_compress_type", []))

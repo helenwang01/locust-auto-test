@@ -36,7 +36,7 @@ SIDE_PATH="${SIDE_PATH:-/websocket}"
 SIDE_USE_SSL="${SIDE_USE_SSL:-false}"
 
 CHATROOM_MESSAGE_TYPE="${CHATROOM_MESSAGE_TYPE:-text}"
-CHATROOM_MESSAGE_MULTIPLIER="${CHATROOM_MESSAGE_MULTIPLIER:-200}"
+CHATROOM_MESSAGE_MULTIPLIER="${CHATROOM_MESSAGE_MULTIPLIER:-20}"
 CSV_FULL_HISTORY="${CSV_FULL_HISTORY:-true}"
 
 usage() {
@@ -50,7 +50,7 @@ Default mixed scenario:
   side: ${SIDE_APP_KEY}, worker-5 standalone, websocket port 4200 path /websocket,
         3 rooms * 102 users,
         1 sender/room * 1 msg/s = 1 qps/room, 3 qps total
-  message: text, hello * 200 = 1000 chars
+  message: text, hello * 20 = 100 chars
 
 Common overrides:
   RUN_TIME=45m $0
