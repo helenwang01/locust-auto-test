@@ -28,6 +28,8 @@ SIDE_USERS_PER_ROOM="${SIDE_USERS_PER_ROOM:-102}"
 SIDE_SENDER_PER_ROOM="${SIDE_SENDER_PER_ROOM:-1}"
 SIDE_ROOM_MSG_RPS="${SIDE_ROOM_MSG_RPS:-1}"
 SIDE_CSV_PREFIX="${SIDE_CSV_PREFIX:-/tmp/logs/chatroom_mixed_side}"
+SIDE_ROOM_SEED="${SIDE_ROOM_SEED:-}"
+SIDE_USER_START_INDEX="${SIDE_USER_START_INDEX:-}"
 SIDE_MODE="${SIDE_MODE:-websocket}"
 SIDE_PORT="${SIDE_PORT:-4200}"
 SIDE_PATH="${SIDE_PATH:-/websocket}"
@@ -78,6 +80,8 @@ Environment:
   SIDE_USERS_PER_ROOM=${SIDE_USERS_PER_ROOM}
   SIDE_SENDER_PER_ROOM=${SIDE_SENDER_PER_ROOM}
   SIDE_ROOM_MSG_RPS=${SIDE_ROOM_MSG_RPS}
+  SIDE_ROOM_SEED=${SIDE_ROOM_SEED:-<config data_seed.room_id>}
+  SIDE_USER_START_INDEX=${SIDE_USER_START_INDEX:-1}
   SIDE_MODE=${SIDE_MODE}
   SIDE_PORT=${SIDE_PORT}
   SIDE_PATH=${SIDE_PATH}
@@ -214,6 +218,14 @@ if is_enabled "$CSV_FULL_HISTORY"; then
   csv_args+=("--csv-full-history")
 fi
 
+side_scene_args=()
+if [[ -n "${SIDE_ROOM_SEED}" ]]; then
+  side_scene_args+=("--chatroom-room-seed" "${SIDE_ROOM_SEED}")
+fi
+if [[ -n "${SIDE_USER_START_INDEX}" ]]; then
+  side_scene_args+=("--user-start-index" "${SIDE_USER_START_INDEX}")
+fi
+
 main_worker_pods=()
 # shellcheck disable=SC2206
 main_worker_pods=(${MAIN_WORKER_PODS})
@@ -269,7 +281,7 @@ scripts/start_chatroom_pressure.sh \
 
 echo "[chatroom-mixed-run] start side standalone scenario on ${SIDE_POD}"
 echo "[chatroom-mixed-run] side transport mode=${SIDE_MODE} port=${SIDE_PORT} path=${SIDE_PATH} use_ssl=${SIDE_USE_SSL}"
-echo "[chatroom-mixed-run] side rooms=${SIDE_ROOM_COUNT} users_per_room=${SIDE_USERS_PER_ROOM} sender_per_room=${SIDE_SENDER_PER_ROOM} per_sender_msg_rps=${SIDE_ROOM_MSG_RPS} expected_qps_per_room=$((SIDE_SENDER_PER_ROOM * SIDE_ROOM_MSG_RPS))"
+echo "[chatroom-mixed-run] side rooms=${SIDE_ROOM_COUNT} users_per_room=${SIDE_USERS_PER_ROOM} sender_per_room=${SIDE_SENDER_PER_ROOM} per_sender_msg_rps=${SIDE_ROOM_MSG_RPS} room_seed=${SIDE_ROOM_SEED:-<config>} user_start_index=${SIDE_USER_START_INDEX:-1} expected_qps_per_room=$((SIDE_SENDER_PER_ROOM * SIDE_ROOM_MSG_RPS))"
 run_exec "$SIDE_POD" "
   mkdir -p $(dirname "$SIDE_CSV_PREFIX")
   nohup locust -f ${LOCUSTFILE} \
@@ -284,6 +296,7 @@ run_exec "$SIDE_POD" "
     --room-msg-rps ${SIDE_ROOM_MSG_RPS} \
     --chatroom-message-multiplier ${CHATROOM_MESSAGE_MULTIPLIER} \
     --chatroom-message-type ${CHATROOM_MESSAGE_TYPE} \
+    ${side_scene_args[*]:-} \
     ${csv_args[*]} \
     > /tmp/chatroom-mixed-side.log 2>&1 < /dev/null &
   echo \$!

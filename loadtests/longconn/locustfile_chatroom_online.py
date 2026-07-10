@@ -11,10 +11,12 @@ import time
 from dataclasses import dataclass
 from itertools import count
 from pathlib import Path
-from typing import Optional, TypedDict
+from typing import Any, Optional, TypedDict
 
+import gevent
 from gevent import sleep as gevent_sleep
 from locust import User, events, task
+from locust.runners import LocalRunner, MasterRunner, WorkerRunner
 
 ROOT = Path(__file__).resolve().parents[2]
 for p in (ROOT, ROOT / "src"):
@@ -24,6 +26,7 @@ for p in (ROOT, ROOT / "src"):
 
 from loadtests.common.config_center import LoadtestConfigCenter
 from loadtests.common.locust_runtime import (
+    cli_num_users,
     global_user_index_for_worker,
     local_worker_count,
     local_worker_index,
@@ -37,7 +40,16 @@ def _(parser):
     parser.add_argument("--users-per-room", type=int, default=None, help="个聊天室在线人数；不传则读取场景默认值")
     parser.add_argument("--sender-per-room", type=int, default=None, help="每个聊天室发送者人数；不传则读取场景默认值")
     parser.add_argument("--room-msg-rps", type=float, default=None, help="每个聊天室目标发送速率（条/秒）；不传则读取场景默认值")
+    parser.add_argument("--chatroom-room-seed", type=str, default="", help="聊天室 ID 起点，例如 room_10 会生成 room_10..room_N")
+    parser.add_argument("--user-start-index", type=int, default=1, help="用户编号起点，例如 100000 会从 yc100000 开始")
     parser.add_argument("--chatroom-message", type=str, default="", help="聊天室消息正文，空则使用 config 中默认")
+    parser.add_argument("--chatroom-message-multiplier", type=int, default=1, help="聊天室消息正文重复倍数；最终发送正文为 message * multiplier")
+    parser.add_argument(
+        "--chatroom-message-type",
+        choices=("text", "custom"),
+        default="custom",
+        help="聊天室消息类型：text=文本消息，custom=自定义消息；默认 custom 保持历史行为",
+    )
     parser.add_argument(
         "--enable-lz4-compression",
         action="store_true",
@@ -58,6 +70,42 @@ def _keep_running_when_requests_fail(environment, **_kwargs):
     parsed = getattr(environment, "parsed_options", None)
     if parsed is not None and hasattr(parsed, "exit_code_on_error"):
         parsed.exit_code_on_error = 0
+    _load_runtime_scenario(environment)
+
+    def _handle_online_users_report(environment, msg):
+        data = msg.data if isinstance(msg.data, dict) else {}
+        try:
+            online_users = int(data.get("online_users", 0))
+        except Exception:
+            online_users = 0
+        with _WORKER_ONLINE_COUNTS_LOCK:
+            _WORKER_ONLINE_COUNTS[str(msg.node_id)] = max(0, online_users)
+        _maybe_broadcast_send_start(environment)
+
+    def _handle_send_start(environment, msg):
+        data = msg.data if isinstance(msg.data, dict) else {}
+        try:
+            online_users = int(data.get("online_users", 0))
+        except Exception:
+            online_users = _local_online_users_count()
+        try:
+            target_total_users = int(data.get("target_total_users", 0))
+        except Exception:
+            target_total_users = _target_online_users()
+        _enable_send_start(
+            environment,
+            online_users=max(0, online_users),
+            target_total_users=max(0, target_total_users),
+            source="worker",
+        )
+
+    runner = getattr(environment, "runner", None)
+    if isinstance(runner, MasterRunner):
+        runner.register_message(_MSG_ONLINE_USERS_REPORT, _handle_online_users_report)
+    elif isinstance(runner, WorkerRunner):
+        runner.register_message(_MSG_SEND_START, _handle_send_start)
+
+    gevent.spawn(_online_users_reporter, environment)
 
 
 @events.quitting.add_listener
@@ -78,9 +126,12 @@ class ChatroomScenarioConfig:
     room_msg_rps: float
     task_interval_s: float
     user_prefix: str
+    user_start_index: int
     pad: int
     password: str
     message: str
+    message_multiplier: int
+    message_type: str
     app_key: str
     host: str
     port: int
@@ -140,8 +191,18 @@ _ONLINE_USERS_SNAPSHOT: tuple[str, ...] = ()
 _ONLINE_USERS_LOCK = threading.Lock()
 _ONLINE_USERS_READY_REPORTED = False
 _ONLINE_USERS_READY_LOCK = threading.Lock()
+_SEND_START_EVENT = threading.Event()
+_SEND_START_MONO: float | None = None
+_SEND_START_REPORTED = False
+_SEND_START_REPORTED_LOCK = threading.Lock()
+_WORKER_ONLINE_COUNTS: dict[str, int] = {}
+_WORKER_ONLINE_COUNTS_LOCK = threading.Lock()
+_ONLINE_USERS_REPORT_INTERVAL_S = 1.0
+_MSG_ONLINE_USERS_REPORT = "chatroom_online_users_report"
+_MSG_SEND_START = "chatroom_send_start"
 _SCENARIO_CACHE: ChatroomScenarioConfig | None = None
 _SCENARIO_CACHE_LOCK = threading.Lock()
+_RUN_TARGET_USERS: int | None = None
 
 
 def _fmt_user(prefix: str, idx: int, pad: int) -> str:
@@ -162,6 +223,109 @@ def _mark_online_users_ready_reported() -> bool:
             return False
         _ONLINE_USERS_READY_REPORTED = True
         return True
+
+
+def _mark_send_start_reported() -> bool:
+    global _SEND_START_REPORTED
+    with _SEND_START_REPORTED_LOCK:
+        if _SEND_START_REPORTED:
+            return False
+        _SEND_START_REPORTED = True
+        return True
+
+
+def _local_online_users_count() -> int:
+    with _ONLINE_USERS_LOCK:
+        return len(_ONLINE_USERS)
+
+
+def _target_online_users() -> int:
+    cfg = _SCENARIO_CACHE
+    if cfg is None:
+        return 0
+    configured_total = cfg.room_count * cfg.users_per_room
+    if _RUN_TARGET_USERS is not None and _RUN_TARGET_USERS >= 1:
+        return min(_RUN_TARGET_USERS, configured_total)
+    return configured_total
+
+
+def _total_reported_online_users() -> int:
+    with _WORKER_ONLINE_COUNTS_LOCK:
+        return sum(_WORKER_ONLINE_COUNTS.values())
+
+
+def _enable_send_start(environment: Any, *, online_users: int, target_total_users: int, source: str) -> None:
+    global _SEND_START_MONO
+    if _SEND_START_EVENT.is_set():
+        return
+    _SEND_START_MONO = time.monotonic()
+    _SEND_START_EVENT.set()
+    if _mark_send_start_reported():
+        events.request.fire(
+            request_type="im",
+            name="chatroom_send_start",
+            response_time=float(online_users),
+            response_length=0,
+            exception=None,
+            context={
+                "online_users": online_users,
+                "target_total_users": target_total_users,
+                "source": source,
+            },
+        )
+
+
+def _maybe_broadcast_send_start(environment: Any) -> None:
+    runner = getattr(environment, "runner", None)
+    target_total_users = _target_online_users()
+    if target_total_users < 1 or _SEND_START_EVENT.is_set():
+        return
+
+    if isinstance(runner, MasterRunner):
+        online_users = _total_reported_online_users()
+        if online_users >= target_total_users:
+            _enable_send_start(
+                environment,
+                online_users=online_users,
+                target_total_users=target_total_users,
+                source="master",
+            )
+            runner.send_message(
+                _MSG_SEND_START,
+                data={
+                    "online_users": online_users,
+                    "target_total_users": target_total_users,
+                    "ts_ms": int(time.time() * 1000),
+                },
+            )
+    elif isinstance(runner, LocalRunner):
+        online_users = _local_online_users_count()
+        if online_users >= target_total_users:
+            _enable_send_start(
+                environment,
+                online_users=online_users,
+                target_total_users=target_total_users,
+                source="local",
+            )
+
+
+def _online_users_reporter(environment: Any) -> None:
+    while True:
+        gevent_sleep(_ONLINE_USERS_REPORT_INTERVAL_S)
+        try:
+            runner = getattr(environment, "runner", None)
+            _maybe_broadcast_send_start(environment)
+            if isinstance(runner, WorkerRunner) and not _SEND_START_EVENT.is_set():
+                runner.send_message(
+                    _MSG_ONLINE_USERS_REPORT,
+                    data={
+                        "online_users": _local_online_users_count(),
+                        "target_total_users": _target_online_users(),
+                        "ts_ms": int(time.time() * 1000),
+                    },
+                )
+        except Exception:
+            continue
 
 
 def _build_room_ids(seed_room_id: str, room_count: int) -> tuple[str, ...]:
@@ -202,7 +366,7 @@ def _connect_kwargs(cfg: ChatroomScenarioConfig) -> ConnectKwargs:
 
 
 def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
-    global _SCENARIO_CACHE
+    global _RUN_TARGET_USERS, _SCENARIO_CACHE
     with _SCENARIO_CACHE_LOCK:
         if _SCENARIO_CACHE is not None:
             return _SCENARIO_CACHE
@@ -218,6 +382,10 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
         users_per_room_raw = getattr(parsed, "users_per_room", None)
         sender_per_room_raw = getattr(parsed, "sender_per_room", None)
         room_msg_rps_raw = getattr(parsed, "room_msg_rps", None)
+        room_seed_raw = str(getattr(parsed, "chatroom_room_seed", "") or "").strip()
+        user_start_index_raw = getattr(parsed, "user_start_index", 1)
+        message_multiplier_raw = getattr(parsed, "chatroom_message_multiplier", 1)
+        message_type_raw = str(getattr(parsed, "chatroom_message_type", "custom") or "custom").strip().lower()
         enable_receive_metrics = bool(getattr(parsed, "enable_receive_metrics", False))
         enable_ack_metrics = bool(getattr(parsed, "enable_ack_metrics", False))
         enable_lz4_cli = bool(getattr(parsed, "enable_lz4_compression", False))
@@ -230,6 +398,8 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
         users_per_room = int(cr.users_per_room) if _is_blank(users_per_room_raw) else int(users_per_room_raw)
         sender_per_room = int(cr.sender_per_room) if _is_blank(sender_per_room_raw) else int(sender_per_room_raw)
         room_msg_rps = float(cr.room_msg_rps) if _is_blank(room_msg_rps_raw) else float(room_msg_rps_raw)
+        user_start_index = int(user_start_index_raw or 1)
+        message_multiplier = int(message_multiplier_raw or 1)
         msg = str(getattr(parsed, "chatroom_message", "") or "").strip()
 
         if room_count < 1:
@@ -240,9 +410,16 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             raise RuntimeError("--sender-per-room 必须在 1..users-per-room 范围内")
         if room_msg_rps <= 0:
             raise RuntimeError("--room-msg-rps 必须 > 0")
+        if user_start_index < 1:
+            raise RuntimeError("--user-start-index 必须 >= 1")
+        if message_multiplier < 1:
+            raise RuntimeError("--chatroom-message-multiplier 必须 >= 1")
+        if message_type_raw not in ("text", "custom"):
+            raise RuntimeError("--chatroom-message-type 必须是 text 或 custom")
 
-        message = msg or cr.message or lc.message
-        room_ids = _build_room_ids(_SEED.room_id, room_count)
+        message = (msg or cr.message or lc.message) * message_multiplier
+        room_ids = _build_room_ids(room_seed_raw or _SEED.room_id, room_count)
+        _RUN_TARGET_USERS = cli_num_users(environment)
         enable_lz4_compression = bool(lc.enable_lz4_compression)
         if enable_lz4_cli:
             enable_lz4_compression = True
@@ -256,9 +433,12 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             room_msg_rps=room_msg_rps,
             task_interval_s=1.0 / room_msg_rps,
             user_prefix=_SEED.user_prefix,
+            user_start_index=user_start_index,
             pad=_SEED.user_pad,
             password=_SEED.user_password,
             message=message,
+            message_multiplier=message_multiplier,
+            message_type=message_type_raw,
             app_key=lc.app_key,
             host=lc.host,
             port=lc.port,
@@ -317,8 +497,28 @@ class ChatroomOnlineUser(User):
             ring_total=self._ring_total,
             worker_index=self.worker_index,
             worker_count=self.worker_count,
+            allow_surplus=True,
         )
-        self.username = _fmt_user(self.cfg.user_prefix, self.user_idx, self.cfg.pad)
+        self.is_surplus_user = self.user_idx is None
+        if self.is_surplus_user:
+            self.username = ""
+            self.secret = ""
+            self.room_id = ""
+            self.room_pos = 0
+            self.is_sender = False
+            self.client = None
+            self.is_online = False
+            self._last_online_users_report_second = -1
+            self._connect_exhausted = True
+            self._metric_q = queue.SimpleQueue()
+            self._send_seq = 0
+            self._target_send_rps_reported = True
+            self._next_send_at_mono = None
+            self._send_enabled_at_mono = None
+            self._custom_payload_template = None
+            return
+        account_idx = self.cfg.user_start_index + self.user_idx - 1
+        self.username = _fmt_user(self.cfg.user_prefix, account_idx, self.cfg.pad)
         self.secret = self.cfg.password
 
         room_seq = ((self.user_idx - 1) // self.cfg.users_per_room) + 1
@@ -459,11 +659,13 @@ class ChatroomOnlineUser(User):
         with _ONLINE_USERS_LOCK:
             _ONLINE_USERS.add(self.username)
             _refresh_online_users_snapshot_locked()
+        _maybe_broadcast_send_start(self.environment)
 
     def _disconnect(self):
         with _ONLINE_USERS_LOCK:
             _ONLINE_USERS.discard(self.username)
             _refresh_online_users_snapshot_locked()
+        _maybe_broadcast_send_start(self.environment)
 
         self._send_enabled_at_mono = None
         self._next_send_at_mono = None
@@ -525,7 +727,21 @@ class ChatroomOnlineUser(User):
             ts_ms=int(time.time() * 1000),
         )
 
+    def _send_chatroom_message(self) -> None:
+        if self.cfg.message_type == "text":
+            self.client.send_chatroom_message(self.room_id, self.cfg.message)
+            return
+
+        custom_message = self._build_custom_message()
+        self.client.send_chatroom_custom_message(
+            self.room_id,
+            custom_event="ROOM_CHAT",
+            custom_exts={"data": custom_message},
+        )
+
     def on_start(self):
+        if self.is_surplus_user:
+            return
         try:
             if self.user_idx <= min(5, self._ring_total):
                 print(
@@ -549,6 +765,9 @@ class ChatroomOnlineUser(User):
 
     @task
     def chatroom_send_once(self):
+        if self.is_surplus_user:
+            gevent_sleep(60.0)
+            return
         self._flush_metric_queue()
         self._report_online_users_metric()
         self._report_target_send_rps_once()
@@ -565,18 +784,18 @@ class ChatroomOnlineUser(User):
             self._flush_metric_queue()
             return
 
+        if not _SEND_START_EVENT.is_set():
+            gevent_sleep(0.05)
+            self._flush_metric_queue()
+            return
+
         if self._send_enabled_at_mono is not None and time.monotonic() < self._send_enabled_at_mono:
             gevent_sleep(0.05)
             return
 
         try:
             self._pace_sender_before_send()
-            custom_message = self._build_custom_message()
-            self.client.send_chatroom_custom_message(
-                self.room_id,
-                custom_event="ROOM_CHAT",
-                custom_exts={"data": custom_message},
-            )
+            self._send_chatroom_message()
             self._report_room_send_count()
         except Exception as exc:
             self._fire_event(
