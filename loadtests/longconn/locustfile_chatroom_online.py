@@ -45,6 +45,18 @@ def _(parser):
     parser.add_argument("--chatroom-message", type=str, default="", help="聊天室消息正文，空则使用 config 中默认")
     parser.add_argument("--chatroom-message-multiplier", type=int, default=1, help="聊天室消息正文重复倍数；最终发送正文为 message * multiplier")
     parser.add_argument(
+        "--chatroom-message-bytes",
+        type=int,
+        default=0,
+        help="生成指定 UTF-8 字节数的聊天室消息正文；>0 时覆盖 message * multiplier 逻辑",
+    )
+    parser.add_argument(
+        "--chatroom-message-pattern",
+        choices=("formal", "repeat", "random"),
+        default="formal",
+        help="指定 --chatroom-message-bytes 时的正文模式：formal=业务 JSON，repeat=高压缩重复文本，random=低压缩随机文本",
+    )
+    parser.add_argument(
         "--chatroom-message-type",
         choices=("text", "custom"),
         default="custom",
@@ -131,6 +143,8 @@ class ChatroomScenarioConfig:
     password: str
     message: str
     message_multiplier: int
+    message_bytes: int
+    message_pattern: str
     message_type: str
     app_key: str
     host: str
@@ -338,6 +352,92 @@ def _build_room_ids(seed_room_id: str, room_count: int) -> tuple[str, ...]:
     return tuple(f"{base}{i}" for i in range(1, room_count + 1))
 
 
+def _utf8_size(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _repeat_to_bytes(seed: str, target_bytes: int) -> str:
+    if target_bytes < 1:
+        raise RuntimeError("--chatroom-message-bytes 必须 >= 1")
+    seed_bytes = seed.encode("utf-8")
+    if not seed_bytes:
+        raise RuntimeError("message seed must not be empty")
+    repeats = (target_bytes // len(seed_bytes)) + 2
+    text = seed * repeats
+    return text.encode("utf-8")[:target_bytes].decode("utf-8", errors="ignore")
+
+
+def _random_message_bytes(target_bytes: int) -> str:
+    alphabet = string.ascii_letters + string.digits + "-_"
+    return "".join(random.choices(alphabet, k=target_bytes))
+
+
+def _formal_message_bytes(target_bytes: int) -> str:
+    if target_bytes < 1:
+        raise RuntimeError("--chatroom-message-bytes 必须 >= 1")
+
+    template = {
+        "type": "ROOM_CHAT",
+        "platform": "android",
+        "sdk": "msync",
+        "appVersion": "6.0.0",
+        "traceId": "trace-0000000000000000",
+        "sessionId": "session-0000000000000000",
+        "contentType": "custom",
+        "userProfile": {
+            "uid": "2021457055",
+            "nickname": "loadtest-user",
+            "svipLevel": "2",
+            "guardLevel": "0",
+            "liveNo": "116872562",
+        },
+        "ext": {
+            "source": "locust",
+            "region": "tke",
+            "route": "chatroom",
+            "compress": "lz4",
+        },
+        "payload": "",
+    }
+    prefix = json.dumps(template, ensure_ascii=True, separators=(",", ":"))
+    marker = '"payload":""'
+    marker_pos = prefix.find(marker)
+    if marker_pos < 0:
+        raise RuntimeError("formal message template missing payload marker")
+    head = prefix[: marker_pos + len('"payload":"')]
+    tail = prefix[marker_pos + len(marker) - 1 :]
+    fixed_size = _utf8_size(head + tail)
+    if target_bytes < fixed_size:
+        raise RuntimeError(
+            f"--chatroom-message-bytes={target_bytes} too small for formal pattern; minimum={fixed_size}"
+        )
+
+    filler_size = target_bytes - fixed_size
+    fragments = (
+        "Lorem ipsum dolor sit amet, consectetur adipiscing elit. "
+        "Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. "
+        "chatroom message payload route normal custom ext profile live room "
+    )
+    filler = _repeat_to_bytes(fragments, filler_size) if filler_size else ""
+    message = head + filler + tail
+    actual_size = _utf8_size(message)
+    if actual_size != target_bytes:
+        raise RuntimeError(f"formal message size mismatch: expected={target_bytes}, actual={actual_size}")
+    return message
+
+
+def _build_message_body(*, base_message: str, multiplier: int, target_bytes: int, pattern: str) -> str:
+    if target_bytes <= 0:
+        return base_message * multiplier
+    if pattern == "formal":
+        return _formal_message_bytes(target_bytes)
+    if pattern == "repeat":
+        return _repeat_to_bytes(base_message or "hello", target_bytes)
+    if pattern == "random":
+        return _random_message_bytes(target_bytes)
+    raise RuntimeError("--chatroom-message-pattern 必须是 formal、repeat 或 random")
+
+
 def _client_options(cfg: ChatroomScenarioConfig) -> dict[str, object]:
     return {
         "app_key": cfg.app_key,
@@ -385,6 +485,8 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
         room_seed_raw = str(getattr(parsed, "chatroom_room_seed", "") or "").strip()
         user_start_index_raw = getattr(parsed, "user_start_index", 1)
         message_multiplier_raw = getattr(parsed, "chatroom_message_multiplier", 1)
+        message_bytes_raw = getattr(parsed, "chatroom_message_bytes", 0)
+        message_pattern_raw = str(getattr(parsed, "chatroom_message_pattern", "formal") or "formal").strip().lower()
         message_type_raw = str(getattr(parsed, "chatroom_message_type", "custom") or "custom").strip().lower()
         enable_receive_metrics = bool(getattr(parsed, "enable_receive_metrics", False))
         enable_ack_metrics = bool(getattr(parsed, "enable_ack_metrics", False))
@@ -400,6 +502,7 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
         room_msg_rps = float(cr.room_msg_rps) if _is_blank(room_msg_rps_raw) else float(room_msg_rps_raw)
         user_start_index = int(user_start_index_raw or 1)
         message_multiplier = int(message_multiplier_raw or 1)
+        message_bytes = int(message_bytes_raw or 0)
         msg = str(getattr(parsed, "chatroom_message", "") or "").strip()
 
         if room_count < 1:
@@ -414,10 +517,20 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             raise RuntimeError("--user-start-index 必须 >= 1")
         if message_multiplier < 1:
             raise RuntimeError("--chatroom-message-multiplier 必须 >= 1")
+        if message_bytes < 0:
+            raise RuntimeError("--chatroom-message-bytes 必须 >= 0")
+        if message_pattern_raw not in ("formal", "repeat", "random"):
+            raise RuntimeError("--chatroom-message-pattern 必须是 formal、repeat 或 random")
         if message_type_raw not in ("text", "custom"):
             raise RuntimeError("--chatroom-message-type 必须是 text 或 custom")
 
-        message = (msg or cr.message or lc.message) * message_multiplier
+        base_message = msg or cr.message or lc.message
+        message = _build_message_body(
+            base_message=base_message,
+            multiplier=message_multiplier,
+            target_bytes=message_bytes,
+            pattern=message_pattern_raw,
+        )
         room_ids = _build_room_ids(room_seed_raw or _SEED.room_id, room_count)
         _RUN_TARGET_USERS = cli_num_users(environment)
         enable_lz4_compression = bool(lc.enable_lz4_compression)
@@ -438,6 +551,8 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             password=_SEED.user_password,
             message=message,
             message_multiplier=message_multiplier,
+            message_bytes=message_bytes,
+            message_pattern=message_pattern_raw,
             message_type=message_type_raw,
             app_key=lc.app_key,
             host=lc.host,

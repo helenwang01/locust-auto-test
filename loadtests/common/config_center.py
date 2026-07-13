@@ -379,38 +379,17 @@ class LoadtestConfigCenter:
             # 单聊脚本不强依赖聊天室场景，缺失时保持兼容。
             chatroom_ids = tuple()
         return LongConnScenarioConfig(
-            offline_at_s=self._require_int(
-                self.loc.get("singlechat_offline_at_s"),
-                "locust.singlechat_offline_at_s",
-            ),
-            offline_count=self._require_int(
-                self.loc.get("singlechat_offline_count"),
-                "locust.singlechat_offline_count",
-            ),
-            online1_at_s=self._require_int(
-                self.loc.get("singlechat_online1_at_s"),
-                "locust.singlechat_online1_at_s",
-            ),
-            online1_count=self._require_int(
-                self.loc.get("singlechat_online1_count"),
-                "locust.singlechat_online1_count",
-            ),
-            online2_at_s=self._require_int(
-                self.loc.get("singlechat_online2_at_s"),
-                "locust.singlechat_online2_at_s",
-            ),
-            online2_count=self._require_int(
-                self.loc.get("singlechat_online2_count"),
-                "locust.singlechat_online2_count",
-            ),
-            message_interval_s=self._require_float(
-                self.loc.get("singlechat_message_interval_s"),
-                "locust.singlechat_message_interval_s",
-            ),
+            offline_at_s=self._optional_int("singlechat_offline_at_s", 200),
+            offline_count=self._optional_int("singlechat_offline_count", 10),
+            online1_at_s=self._optional_int("singlechat_online1_at_s", 240),
+            online1_count=self._optional_int("singlechat_online1_count", 7),
+            online2_at_s=self._optional_int("singlechat_online2_at_s", 300),
+            online2_count=self._optional_int("singlechat_online2_count", 3),
+            message_interval_s=self._optional_float("singlechat_message_interval_s", 1.0),
             user_prefix=seed_cfg.user_prefix,
             pad=seed_cfg.user_pad,
             password=seed_cfg.user_password,
-            message=self._require_str(self.loc.get("message"), "locust.message"),
+            message=str(self.loc.get("message") or "hello"),
             app_key=self._require_str(self.rest.app_key, "rest.app_key"),
             host=self._require_str(self.loc_env.get("host"), "locust.host"),
             port=self._require_int(self.loc_env.get("port"), "locust.port"),
@@ -437,6 +416,18 @@ class LoadtestConfigCenter:
             rest_users_path=self._require_str(self.rest.users_path_default, "rest.users_path"),
             chatroom_ids=chatroom_ids,
         )
+
+    def _optional_int(self, key: str, default: int) -> int:
+        v = self.loc.get(key)
+        if _is_missing(v):
+            return default
+        return self._require_int(v, f"locust.{key}")
+
+    def _optional_float(self, key: str, default: float) -> float:
+        v = self.loc.get(key)
+        if _is_missing(v):
+            return default
+        return self._require_float(v, f"locust.{key}")
 
     @staticmethod
     def _require_dict(root: dict[str, Any], key: str, path: str) -> dict[str, Any]:

@@ -22,6 +22,7 @@ Examples:
   $0 10000 200 10m 20 500 2 5 4 1
   CHATROOM_MESSAGE_TYPE=text $0 3000 100 1h 600 5 5 1 24
   $0 3000 100 1h 600 5 5 1 24 --chatroom-message-type text
+  $0 100000 100 40m 1 100000 10 2 24 --chatroom-message-bytes 1024 --chatroom-message-pattern formal --enable-lz4-compression
 
 Environment:
   NS=${NS}
