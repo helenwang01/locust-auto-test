@@ -8,7 +8,7 @@ Run:
   pytest -q -s -m add_friends tests/test_add_friends.py
 """
 
-from typing import Any, Iterable, List
+from typing import Any, Iterable, List, Tuple
 import pytest
 import requests
 
@@ -26,6 +26,39 @@ def _metadata_headers(*, token: str, metadata_org: str, metadata_app: str, metad
 def _chunk(lst: List[str], size: int) -> Iterable[List[str]]:
     for i in range(0, len(lst), size):
         yield lst[i : i + size]
+
+
+def _is_add_contact_success(resp: requests.Response) -> tuple[bool, Any, str]:
+    body: Any = None
+    try:
+        body = resp.json()
+    except Exception:
+        body = None
+
+    text = resp.text or ""
+    success = 200 <= resp.status_code < 300
+
+    if not success and isinstance(body, dict):
+        code = body.get("code")
+        if code in (0, 200):
+            success = True
+
+    if not success and resp.status_code in (400, 409):
+        low = text.lower()
+        if any(k in low for k in ("exist", "duplicate", "already", "contact")):
+            success = True
+
+    return success, body, text
+
+
+def _build_singlechat_contact_pairs(*, prefix: str, start: int, end: int) -> list[Tuple[str, str]]:
+    if end <= start:
+        raise RuntimeError(f"singlechat contact range must contain at least 2 users, got {start}..{end}")
+
+    users = [f"{prefix}{i}" for i in range(start, end + 1)]
+    pairs = [(users[i], users[i + 1]) for i in range(0, len(users) - 1)]
+    pairs.append((users[-1], users[0]))
+    return pairs
 
 
 @pytest.mark.add_friends
@@ -211,3 +244,58 @@ def test_set_friend_remark_batch(data_seed_config, rest_client):
             print(f"[set-remark] done {done}/{count}")
 
     assert done == count, f"Expected to set remarks for {count} friends, actually {done}"
+
+
+@pytest.mark.add_friends
+@pytest.mark.singlechat_friends
+class TestSinglechatFriendPreparation:
+    """Prepare adjacent contacts for singlechat pressure tests."""
+
+    def test_add_singlechat_ring_contacts(self, data_seed_config, rest_client):
+        prefix = data_seed_config.user_prefix
+        start = data_seed_config.create_users_start
+        end = data_seed_config.create_users_end
+        timeout = data_seed_config.user_timeout_s
+
+        if not prefix:
+            pytest.fail("配置错误：data_seed.user_prefix 不能为空")
+
+        try:
+            pairs = _build_singlechat_contact_pairs(prefix=prefix, start=start, end=end)
+        except RuntimeError as e:
+            pytest.fail(str(e))
+
+        print(
+            f"[singlechat-friends] app={rest_client.org_name}#{rest_client.app_name}, "
+            f"range={prefix}{start}..{prefix}{end}, pairs={len(pairs)}"
+        )
+
+        done = 0
+        for idx, (owner, friend) in enumerate(pairs, 1):
+            url = f"{rest_client.users_path}/{owner}/contacts/users/{friend}"
+            try:
+                resp = rest_client.post(url, data="", timeout=timeout)
+            except requests.RequestException as e:
+                pytest.fail(
+                    f"Request error add contact "
+                    f"(idx={idx}/{len(pairs)}, owner={owner}, friend={friend}, "
+                    f"url={rest_client.build_url(url)}): {e}"
+                )
+
+            success, body, text = _is_add_contact_success(resp)
+            if not success:
+                message = ""
+                if isinstance(body, dict):
+                    message = str(body.get("message") or body.get("error") or body.get("desc") or "")
+                snippet = (message or text or "")[:500]
+                pytest.fail(
+                    f"HTTP {resp.status_code} add contact failed "
+                    f"(idx={idx}/{len(pairs)}, owner={owner}, friend={friend}, "
+                    f"url={rest_client.build_url(url)}, body={snippet})"
+                )
+
+            done += 1
+            if done % 100 == 0 or done == len(pairs):
+                print(f"[singlechat-friends] done {done}/{len(pairs)}")
+
+        assert done == len(pairs), f"Expected to add {len(pairs)} contacts, actually {done}"

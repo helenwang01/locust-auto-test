@@ -9,6 +9,8 @@ from utils.config import load_yaml_config, rest_ctx
 
 # loadtests/longconn/locustfile_chatroom_online.py：未设置 LOCUST_CHATROOM_SCENE 时使用的场景名
 DEFAULT_CHATROOM_LONGCONN_SCENE_NAME = "chatroom-online-small"
+# loadtests/longconn/locustfile_singlechat_online.py：未设置 LOCUST_SINGLECHAT_SCENE 时使用的场景名
+DEFAULT_SINGLECHAT_SCENE_NAME = "singlechat-online-small"
 
 
 def _is_missing(v: Any) -> bool:
@@ -53,6 +55,8 @@ class DataSeedConfig:
     create_users_concurrency: int
     friends_count: int
     friends_owner: str
+    block_user_prefix: str
+    block_user_count: int
     metadata_org: str
     metadata_app: str
     metadata_role: str
@@ -103,6 +107,7 @@ class LongConnScenarioConfig:
     online2_count: int
     message_interval_s: float
     user_prefix: str
+    user_start_index: int
     pad: int
     password: str
     message: str
@@ -125,6 +130,8 @@ class LongConnScenarioConfig:
     rest_app_name: str
     rest_users_path: str
     chatroom_ids: tuple[str, ...]
+    enable_receive_metrics: bool
+    enable_ack_metrics: bool
 
 
 class LoadtestConfigCenter:
@@ -205,6 +212,14 @@ class LoadtestConfigCenter:
             ),
             friends_count=self._require_int(self.seed.get("friends_count"), "data_seed.friends_count"),
             friends_owner=self._require_str(self.seed.get("friends_owner"), "data_seed.friends_owner"),
+            block_user_prefix=self._require_str(
+                self.seed.get("block_user_prefix", "yctest"),
+                "data_seed.block_user_prefix",
+            ),
+            block_user_count=self._require_int(
+                self.seed.get("block_user_count", 50),
+                "data_seed.block_user_count",
+            ),
             metadata_org=self._require_str(self.seed.get("metadata_org"), "data_seed.metadata_org"),
             metadata_app=self._require_str(self.seed.get("metadata_app"), "data_seed.metadata_app"),
             metadata_role=self._require_str(self.seed.get("metadata_role"), "data_seed.metadata_role"),
@@ -387,6 +402,7 @@ class LoadtestConfigCenter:
             online2_count=self._optional_int("singlechat_online2_count", 3),
             message_interval_s=self._optional_float("singlechat_message_interval_s", 1.0),
             user_prefix=seed_cfg.user_prefix,
+            user_start_index=1,
             pad=seed_cfg.user_pad,
             password=seed_cfg.user_password,
             message=str(self.loc.get("message") or "hello"),
@@ -415,6 +431,119 @@ class LoadtestConfigCenter:
             rest_app_name=self._require_str(self.rest.app, "rest.app_name"),
             rest_users_path=self._require_str(self.rest.users_path_default, "rest.users_path"),
             chatroom_ids=chatroom_ids,
+            enable_receive_metrics=False,
+            enable_ack_metrics=False,
+        )
+
+    def singlechat(self, name: str | None = None) -> LongConnScenarioConfig:
+        """读取单聊长连接压测场景。
+
+        data_seed 仍作为造数和 tests 的基础配置；单聊场景只覆盖压测身份、
+        消息与连接参数。解析顺序：参数 name → LOCUST_SINGLECHAT_SCENE →
+        默认 singlechat-online-small。
+        """
+        env_pick = str(os.environ.get("LOCUST_SINGLECHAT_SCENE") or "").strip()
+        resolved = (name or env_pick or DEFAULT_SINGLECHAT_SCENE_NAME).strip()
+
+        scenes = self.loc.get("scenes")
+        if not isinstance(scenes, list):
+            raise RuntimeError("locust.scenes 缺失或类型错误，必须为数组")
+
+        selected: dict[str, Any] | None = None
+        for item in scenes:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("name", "")).strip() == resolved:
+                selected = item
+                break
+        if selected is None:
+            raise RuntimeError(f"locust.scenes 中未找到单聊压测场景: {resolved}")
+
+        scene_type = str(selected.get("type", "") or "").strip().lower()
+        if scene_type and scene_type != "singlechat":
+            raise RuntimeError(f"场景 {resolved!r} type={scene_type!r}，不是 singlechat 场景")
+
+        seed_cfg = self.data_seed_config()
+        base = f"locust.scenes[{resolved}]"
+
+        def _scene_int(key: str, default: int, *, locust_key: str | None = None) -> int:
+            v = selected.get(key)
+            if _is_missing(v):
+                return self._optional_int(locust_key, default) if locust_key else default
+            return self._require_int(v, f"{base}.{key}")
+
+        def _scene_float(key: str, default: float, *, locust_key: str | None = None) -> float:
+            v = selected.get(key)
+            if _is_missing(v):
+                return self._optional_float(locust_key, default) if locust_key else default
+            return self._require_float(v, f"{base}.{key}")
+
+        def _scene_str(key: str, default: str, *, locust_key: str | None = None) -> str:
+            v = selected.get(key)
+            if _is_missing(v) and locust_key:
+                v = self.loc.get(locust_key)
+            if _is_missing(v):
+                return default
+            return str(v)
+
+        def _scene_bool(key: str, default: bool, *, locust_key: str | None = None) -> bool:
+            v = selected.get(key)
+            if _is_missing(v) and locust_key:
+                v = self.loc.get(locust_key)
+            if _is_missing(v):
+                return default
+            return self._require_bool(v, f"{base}.{key}")
+
+        return LongConnScenarioConfig(
+            offline_at_s=_scene_int("offline_at_s", 200, locust_key="singlechat_offline_at_s"),
+            offline_count=_scene_int("offline_count", 10, locust_key="singlechat_offline_count"),
+            online1_at_s=_scene_int("online1_at_s", 240, locust_key="singlechat_online1_at_s"),
+            online1_count=_scene_int("online1_count", 7, locust_key="singlechat_online1_count"),
+            online2_at_s=_scene_int("online2_at_s", 300, locust_key="singlechat_online2_at_s"),
+            online2_count=_scene_int("online2_count", 3, locust_key="singlechat_online2_count"),
+            message_interval_s=_scene_float(
+                "message_interval_s",
+                1.0,
+                locust_key="singlechat_message_interval_s",
+            ),
+            user_prefix=_scene_str("user_prefix", seed_cfg.user_prefix),
+            user_start_index=_scene_int("user_start_index", 1),
+            pad=_scene_int("user_pad", seed_cfg.user_pad),
+            password=_scene_str("password", seed_cfg.user_password),
+            message=_scene_str("message", "hello", locust_key="message"),
+            app_key=self._require_str(self.rest.app_key, "rest.app_key"),
+            host=_scene_str("host", self._require_str(self.loc_env.get("host"), "locust.host")),
+            port=_scene_int("port", self._require_int(self.loc_env.get("port"), "locust.port")),
+            mode=_scene_str("mode", self._require_str(self.loc_env.get("mode"), "locust.mode")).lower(),
+            use_ssl=_scene_bool("use_ssl", self._require_bool(self.loc_env.get("use_ssl"), "locust.use_ssl")),
+            path=_scene_str("path", self._require_str(self.loc_env.get("path"), "locust.path")),
+            client_resource=_scene_str(
+                "client_resource",
+                self._require_str(self.loc.get("client_resource"), "locust.client_resource"),
+            ),
+            debug=_scene_bool("debug", self._require_bool(self.loc.get("debug"), "locust.debug")),
+            console_log=_scene_bool(
+                "console_log",
+                self._require_bool(self.loc.get("console_log"), "locust.console_log"),
+            ),
+            token_url=self.rest.token_url(),
+            token_headers=self.rest.headers(authorization=self.authorization),
+            enable_lz4_compression=_scene_bool(
+                "enable_lz4_compression",
+                self._require_bool(self.loc.get("enable_lz4_compression", False), "locust.enable_lz4_compression"),
+            ),
+            msync_compress_algorimth=_scene_int(
+                "msync_compress_algorimth",
+                self._require_int(self.loc.get("msync_compress_algorimth", 0), "locust.msync_compress_algorimth"),
+            ),
+            ntp_key=_scene_str("ntp_key", str(self.loc.get("ntp_key", "") or "")),
+            rest_base_url=self._require_str(self.rest.base, "rest.rest_url"),
+            rest_org_name=self._require_str(self.rest.org, "rest.org_name"),
+            rest_app_name=self._require_str(self.rest.app, "rest.app_name"),
+            rest_users_path=self._require_str(self.rest.users_path_default, "rest.users_path"),
+            chatroom_ids=tuple(),
+            enable_receive_metrics=_scene_bool("enable_receive_metrics", False),
+            enable_ack_metrics=_scene_bool("enable_ack_metrics", False),
         )
 
     def _optional_int(self, key: str, default: int) -> int:

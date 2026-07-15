@@ -9,16 +9,18 @@ data_seed:
   user_password: "1"  # 用户登录密码
   user_pad: 0  # 用户编号补零位数，0 表示不补零
   user_timeout_s: 15  # REST 调用超时（秒）
-  create_users_start: 415650  # 批量创建用户起始编号（含）
-  create_users_end: 510000  # 批量创建用户结束编号（含）
+  create_users_start: 1  # 批量创建用户起始编号（含）
+  create_users_end: 1000  # 批量创建用户结束编号（含）
   create_users_batch: 50  # 每批创建用户数（通常 1..50）
   create_users_concurrency: 5  # 批量创建用户并发请求数
-  friends_count: 210  # 导入好友数量
+  friends_count: 1  # 导入好友数量
   friends_owner: yc1  # 好友导入时的 owner 用户名
+  block_user_prefix: yctest  # 用户黑名单目标用户名前缀
+  block_user_count: 50  # 用户黑名单目标数量，每批最多 50 个
   metadata_org: easemob-demo  # metadata 接口请求头：组织
   metadata_app: wang01  # metadata 接口请求头：应用
   metadata_role: admin-user  # metadata 接口请求头：角色
-  room_id: room_1  # 聊天室 ID 种子（生成 room_1..room_N 等）
+  room_id: chatroom_1  # 聊天室 ID 种子（生成 room_1..room_N 等）
 
 rest:
   qa:
@@ -48,26 +50,20 @@ rest:
 
 locust:
   scenes:
-    - name: jingqi-chatroom  # 场景标识（chatroom_scene / 分层模型用）
-      room_count: 20  # 直播间（聊天室）数量
-      room_tiers:
-        hot:
-          room_ratio: 0.2  # 热门档房间占全部房间的比例
-          user_target_min: 80000  # 热门档单房在线下限（目标区间）
-          user_target_max: 100000  # 热门档单房在线上限（目标区间）
-        mid:
-          room_ratio: 0.5  # 中腰部房间占全部房间的比例
-          user_target: 50000  # 中腰部单房在线目标人数
-        tail:
-          room_ratio: 0.3  # 长尾房间占全部房间的比例
-          user_target: 20000  # 长尾单房在线目标人数
-      surge_window_s: 300  # 瞬时涌入窗口时长（秒）
-      surge_curve: s_curve  # 涌入曲线：linear | s_curve | front_loaded
-      peak_target_users: 1200000  # 峰值在线总目标（全房间汇总）
+    - name: singlechat-online-small  # 默认单聊长连接压测场景（可被 LOCUST_SINGLECHAT_SCENE 覆盖）
+      type: singlechat
+      user_prefix: yc  # 单聊登录用户前缀
+      user_start_index: 1  # 单聊用户编号起点，1 表示 yc1 起
+      user_pad: 0  # 单聊使用 yc1..ycN；不受 data_seed.user_pad=60000 影响
+      password: "1"  # 单聊登录密码
+      message_interval_s: 1.0  # 每个 Locust 用户发单聊消息的 pacing（秒）
+      message: hello  # 单聊消息正文
+      enable_ack_metrics: false  # 默认关闭 ACK 指标，降低压测端开销
+      enable_receive_metrics: false  # 默认关闭下行解析指标，降低压测端开销
 
     - name: chatroom-online-small  # 默认聊天室摸高压测场景（可被 LOCUST_CHATROOM_SCENE 覆盖）
-      room_count: 30  # 聊天室数量默认值（可被 --room-count 覆盖）
-      users_per_room: 50  # 每房在线人数默认值（可被 --users-per-room 覆盖）
+      room_count: 2  # 聊天室数量默认值（可被 --room-count 覆盖）
+      users_per_room: 40000  # 每房在线人数默认值（可被 --users-per-room 覆盖）
       sender_per_room: 1  # 每房发送者人数默认值（可被 --sender-per-room 覆盖）
       room_msg_rps: 10  # 每房发送速率默认值（条/秒，可被 --room-msg-rps 覆盖）
 #      send_batch_duration_s: 1  # 每批连续发送时长（秒）
@@ -83,15 +79,6 @@ locust:
   enable_lz4_compression: true  # 是否声明 transport 级 LZ4 并在协商后启用
   msync_compress_algorimth: 0  # 外层 MSync.compress_algorimth，0 表示不压缩
   ntp_key: ""  # Provision.ntp_key，默认留空，按需由服务端/环境注入
-
-  message: hello  # 单聊等场景默认消息正文（聊天室场景可单独覆盖）
-  singlechat_message_interval_s: 1.0  # 单聊发消息间隔（秒）；并发用户数用 locust -u，时长用 locust -t
-  singlechat_offline_at_s: 200  # 首批下线触发时刻（自启动起的秒）
-  singlechat_offline_count: 10  # 首批下线用户数
-  singlechat_online1_at_s: 240  # 第一次重回上线触发时刻（秒）
-  singlechat_online1_count: 7  # 第一次重回上线用户数
-  singlechat_online2_at_s: 300  # 第二次重回上线触发时刻（秒）
-  singlechat_online2_count: 3  # 第二次重回上线用户数
 
   speech_username: tst  # 语音 HTTP 压测用户名
   speech_file_id: ea4bd780-6e1a-11f1-a233-cbbf7ee1db04  # 语音文件 ID

@@ -25,6 +25,7 @@ for p in (ROOT, ROOT / "src"):
         sys.path.insert(0, sp)
 
 from loadtests.common.config_center import LoadtestConfigCenter
+from loadtests.common.longconn_cli import add_longconn_transport_args, resolve_longconn_transport
 from loadtests.common.locust_runtime import (
     cli_num_users,
     global_user_index_for_worker,
@@ -36,6 +37,7 @@ from utils.msync_client import MsyncClient
 
 @events.init_command_line_parser.add_listener
 def _(parser):
+    add_longconn_transport_args(parser)
     parser.add_argument("--room-count", type=int, default=None, help="聊天室数量；不传则读取 locust.scenes 默认值")
     parser.add_argument("--users-per-room", type=int, default=None, help="个聊天室在线人数；不传则读取场景默认值")
     parser.add_argument("--sender-per-room", type=int, default=None, help="每个聊天室发送者人数；不传则读取场景默认值")
@@ -523,6 +525,7 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             raise RuntimeError("--chatroom-message-pattern 必须是 formal、repeat 或 random")
         if message_type_raw not in ("text", "custom"):
             raise RuntimeError("--chatroom-message-type 必须是 text 或 custom")
+        host, port, mode, use_ssl, path = resolve_longconn_transport(parsed, lc)
 
         base_message = msg or cr.message or lc.message
         message = _build_message_body(
@@ -555,11 +558,11 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             message_pattern=message_pattern_raw,
             message_type=message_type_raw,
             app_key=lc.app_key,
-            host=lc.host,
-            port=lc.port,
-            mode=lc.mode,
-            use_ssl=lc.use_ssl,
-            path=lc.path,
+            host=host,
+            port=port,
+            mode=mode,
+            use_ssl=use_ssl,
+            path=path,
             client_resource=lc.client_resource,
             debug=lc.debug,
             console_log=lc.console_log,
