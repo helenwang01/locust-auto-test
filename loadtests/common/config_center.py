@@ -61,6 +61,9 @@ class DataSeedConfig:
     metadata_app: str
     metadata_role: str
     room_id: str
+    group_id: str
+    group_count: int
+    group_members_per_group: int
 
 
 @dataclass(frozen=True)
@@ -224,6 +227,12 @@ class LoadtestConfigCenter:
             metadata_app=self._require_str(self.seed.get("metadata_app"), "data_seed.metadata_app"),
             metadata_role=self._require_str(self.seed.get("metadata_role"), "data_seed.metadata_role"),
             room_id=self._require_str(self.seed.get("room_id"), "data_seed.room_id"),
+            group_id=self._require_str(self.seed.get("group_id", "group_1"), "data_seed.group_id"),
+            group_count=self._require_int(self.seed.get("group_count", 1), "data_seed.group_count"),
+            group_members_per_group=self._require_int(
+                self.seed.get("group_members_per_group", 200),
+                "data_seed.group_members_per_group",
+            ),
         )
 
     def chatroom_scene(self, name: str = "jingqi-chatroom") -> ChatroomSceneConfig:

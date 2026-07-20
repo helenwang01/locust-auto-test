@@ -20,7 +20,10 @@ data_seed:
   metadata_org: easemob-demo  # metadata 接口请求头：组织
   metadata_app: wang01  # metadata 接口请求头：应用
   metadata_role: admin-user  # metadata 接口请求头：角色
-  room_id: chatroom_1  # 聊天室 ID 种子（生成 room_1..room_N 等）
+  room_id: room_1  # 聊天室 ID 种子（生成 room_1..room_N 等）
+  group_id: group_1  # 群组 ID 种子（生成 group_1..group_N 等）
+  group_count: 1  # 批量创建群组数量
+  group_members_per_group: 200  # 每个群组成员数，成员用户名使用 user_prefix + 编号
 
 rest:
   qa:
@@ -62,8 +65,8 @@ locust:
       enable_receive_metrics: false  # 默认关闭下行解析指标，降低压测端开销
 
     - name: chatroom-online-small  # 默认聊天室摸高压测场景（可被 LOCUST_CHATROOM_SCENE 覆盖）
-      room_count: 2  # 聊天室数量默认值（可被 --room-count 覆盖）
-      users_per_room: 40000  # 每房在线人数默认值（可被 --users-per-room 覆盖）
+      room_count: 1  # 聊天室数量默认值（可被 --room-count 覆盖）
+      users_per_room: 6  # 每房在线人数默认值（可被 --users-per-room 覆盖）
       sender_per_room: 1  # 每房发送者人数默认值（可被 --sender-per-room 覆盖）
       room_msg_rps: 10  # 每房发送速率默认值（条/秒，可被 --room-msg-rps 覆盖）
 #      send_batch_duration_s: 1  # 每批连续发送时长（秒）

@@ -43,7 +43,7 @@ class MsyncClient:
     Minimal msync client for single-chat load testing.
     - Transport: TCP (fixed32 length-prefix) or WebSocket (binary)
     - Auth: PROVISION with password
-    - Chat: one-to-one only (MessageBody.Type.CHAT)
+    - Chat: one-to-one, groupchat, and chatroom messages
     - Metrics: server ACK and delivery latency callbacks
     """
 
@@ -501,6 +501,18 @@ class MsyncClient:
         room.domain = "conference.easemob.com"
         return room
 
+    def _group_jid(self, group_id: str) -> jid_pb2.JID:
+        gid = str(group_id or "").strip()
+        if not gid:
+            raise RuntimeError("group_id is empty")
+        if "@" in gid:
+            raise RuntimeError(f"group_id must not contain domain suffix: {gid}")
+        group = jid_pb2.JID()
+        group.app_key = self.appkey
+        group.name = gid
+        group.domain = "conference.easemob.com"
+        return group
+
     def _chat_from_jid(self) -> jid_pb2.JID:
         """对齐参考实现：消息体 from 不带 client_resource。"""
         j = jid_pb2.JID()
@@ -634,6 +646,45 @@ class MsyncClient:
         self._send_packet(ms)
         return msg_id
 
+    def send_group_message(self, group_id: str, content_text: str) -> int:
+        if not self.is_logged_in:
+            raise RuntimeError("not logged in")
+        msg_id = int(time.time() * 1000)
+
+        group_jid = self._group_jid(group_id)
+
+        body = messagebody_pb2.MessageBody()
+        body.type = messagebody_pb2.MessageBody.Type.GROUPCHAT
+
+        j_from = self._chat_from_jid()
+        getattr(body, "from").CopyFrom(j_from)
+        body.to.CopyFrom(group_jid)
+
+        ct = body.contents.add()
+        ct.type = messagebody_pb2.MessageBody.Content.Type.TEXT
+        ct.text = content_text
+
+        meta = msync_pb2.Meta()
+        meta.id = msg_id
+        meta.timestamp = msg_id
+        meta.ns = msync_pb2.Meta.NameSpace.CHAT
+        getattr(meta, "from").CopyFrom(j_from)
+        meta.to.CopyFrom(group_jid)
+        meta.payload = body.SerializeToString()
+
+        ul = msync_pb2.CommSyncUL()
+        ul.meta.CopyFrom(meta)
+
+        ms = msync_pb2.MSync()
+        ms.version = msync_pb2.MSync.MSYNC_V1
+        ms.command = msync_pb2.MSync.SYNC
+        ms.guid.CopyFrom(self._current_jid())
+        ms.payload = ul.SerializeToString()
+
+        self._pending[msg_id] = time.time() * 1000.0
+        self._send_packet(ms)
+        return msg_id
+
     def send_chatroom_custom_message(
         self,
         room_id: str,
@@ -687,10 +738,35 @@ class MsyncClient:
         return msg_id
 
     # --------------- receive loop ---------------
-    def start_receiving(self, on_packet: Callable[[msync_pb2.MSync], None], emit_metrics: bool = True):
-        """Start background loop and invoke callback for each parsed MSync packet."""
+    def start_receiving(
+        self,
+        on_packet: Callable[[msync_pb2.MSync], None],
+        emit_metrics: Optional[bool] = None,
+        *,
+        auto_sync_next_key: bool = True,
+        emit_ack_metrics: Optional[bool] = None,
+        emit_receive_metrics: Optional[bool] = None,
+    ):
+        """Start background loop and invoke callback for each parsed MSync packet.
+
+        ``auto_sync_next_key`` is protocol behavior and should normally stay enabled.
+        Metric switches only control local Locust callbacks and must not change ACK/SYNC flow.
+        ``emit_metrics`` is kept for older callers and maps to both metric switches.
+        """
         if self._rx_thread and self._rx_thread.is_alive():
             return
+        if emit_metrics is not None:
+            if emit_ack_metrics is None:
+                emit_ack_metrics = bool(emit_metrics)
+            if emit_receive_metrics is None:
+                emit_receive_metrics = bool(emit_metrics)
+        else:
+            if emit_ack_metrics is None:
+                emit_ack_metrics = True
+            if emit_receive_metrics is None:
+                emit_receive_metrics = True
+        emit_ack_metrics = bool(emit_ack_metrics)
+        emit_receive_metrics = bool(emit_receive_metrics)
         self._on_packet = on_packet
         self._rx_running = True
 
@@ -704,8 +780,12 @@ class MsyncClient:
                 try:
                     if self._on_packet:
                         self._on_packet(msg)
-                    if emit_metrics:
-                        self._parse_and_emit(msg)
+                    self._parse_and_emit(
+                        msg,
+                        auto_sync_next_key=auto_sync_next_key,
+                        emit_ack_metrics=emit_ack_metrics,
+                        emit_receive_metrics=emit_receive_metrics,
+                    )
                 except Exception:
                     pass
                 if msg.command == msync_pb2.MSync.NOTICE:
@@ -792,7 +872,14 @@ class MsyncClient:
             except Exception:
                 pass
 
-    def _parse_and_emit(self, ms: msync_pb2.MSync):
+    def _parse_and_emit(
+        self,
+        ms: msync_pb2.MSync,
+        *,
+        auto_sync_next_key: bool = True,
+        emit_ack_metrics: bool = True,
+        emit_receive_metrics: bool = True,
+    ):
         if ms.command != msync_pb2.MSync.SYNC:
             return
         # Parse DL payload
@@ -803,17 +890,26 @@ class MsyncClient:
             return
 
         try:
-            if dl.HasField("next_key") and dl.next_key != 0 and dl.HasField("queue"):
+            if auto_sync_next_key and dl.HasField("next_key") and dl.next_key != 0 and dl.HasField("queue"):
                 self._send_sync_ul(dl.queue, int(dl.next_key))
         except Exception:
             pass
 
         # Server ACK path (dl.meta_id + dl.server_id)
         try:
-            if hasattr(dl, "server_id") and hasattr(dl, "meta_id") and dl.HasField("server_id") and dl.HasField("meta_id"):
+            if (
+                emit_ack_metrics
+                and hasattr(dl, "server_id")
+                and hasattr(dl, "meta_id")
+                and dl.HasField("server_id")
+                and dl.HasField("meta_id")
+            ):
                 self._emit_server_ack(int(dl.meta_id), int(dl.server_id))
         except Exception:
             pass
+
+        if not emit_receive_metrics:
+            return
 
         # Delivered messages metas
         metas = []

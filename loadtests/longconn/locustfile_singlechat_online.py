@@ -587,7 +587,9 @@ class TcpSingleChatUser(User):
                 )
             client.start_receiving(
                 lambda _msg: None,
-                emit_metrics=self.cfg.enable_ack_metrics or self.cfg.enable_receive_metrics,
+                auto_sync_next_key=True,
+                emit_ack_metrics=self.cfg.enable_ack_metrics,
+                emit_receive_metrics=self.cfg.enable_receive_metrics,
             )
         except Exception as exc:
             client.disconnect()

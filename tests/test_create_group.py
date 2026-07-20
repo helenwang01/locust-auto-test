@@ -1,8 +1,7 @@
 from __future__ import annotations
 """
 Pytest: create one group with 200 members via REST (real HTTP).
-- Members: yc1..yc200
-- Owner: yc1
+- Members and group count are read from config.data_seed.
 """
 
 import time
@@ -36,52 +35,68 @@ def _extract_group_id(resp_json: Any) -> Optional[str]:
 @pytest.mark.create_group
 class TestCreateGroup:
     def test_create_one_group_with_200_members(self, data_seed_config, rest_client):
-        owner = "yc1"
-        members: List[str] = [f"yc{i}" for i in range(1, 201)]
-        assert len(members) == 200
-        assert owner in members
-
+        group_count = data_seed_config.group_count
+        members_per_group = data_seed_config.group_members_per_group
+        assert group_count >= 1
+        assert members_per_group >= 1
         timeout = data_seed_config.user_timeout_s
-        title = f"测试test{int(time.time())}"
+        created_group_ids: List[str] = []
 
-        payload: Dict[str, Any] = {
-            "members": members,
-            "mute": False,
-            "scale": "large",
-            "allowinvites": True,
-            "max_users": 10000,
-            "public": True,
-            "invite_need_confirm": True,
-            "mute_duration": 0,
-            "debut_msg_num": 0,
-            "custom": "string",
-            "members_only": False,
-            "owner": owner,
-            "description": "RST created group",
-            "title": title,
-            "roles": {
-                "admin": ["yc2"],
-            },
-        }
+        for group_idx in range(1, group_count + 1):
+            start_idx = ((group_idx - 1) * members_per_group) + 1
+            end_idx = start_idx + members_per_group
+            members: List[str] = [f"{data_seed_config.user_prefix}{i}" for i in range(start_idx, end_idx)]
+            owner = members[0]
+            admins = members[1:2]
+            assert len(members) == members_per_group
+            assert owner in members
 
-        try:
-            resp = rest_client.post("/chatgroups", json=payload, timeout=timeout)
-        except requests.RequestException as e:
-            pytest.fail(f"Request error while creating group: {e}")
+            title = f"测试test{int(time.time())}-{group_idx}"
+            payload: Dict[str, Any] = {
+                "members": members,
+                "mute": False,
+                "scale": "large",
+                "allowinvites": True,
+                "max_users": 10000,
+                "public": True,
+                "invite_need_confirm": False,
+                "mute_duration": 0,
+                "debut_msg_num": 0,
+                "custom": "string",
+                "members_only": False,
+                "owner": owner,
+                "description": "RST created group",
+                "title": title,
+                "roles": {
+                    "admin": admins,
+                },
+            }
 
-        assert resp is not None, "response is None"
-        ok = 200 <= resp.status_code < 300
+            try:
+                resp = rest_client.post("/chatgroups", json=payload, timeout=timeout)
+            except requests.RequestException as e:
+                pytest.fail(f"Request error while creating group {group_idx}/{group_count}: {e}")
 
-        body: Any = None
-        try:
-            body = resp.json()
-        except Exception:
-            body = None
+            assert resp is not None, "response is None"
+            ok = 200 <= resp.status_code < 300
 
-        if not ok:
-            snippet = (resp.text or "")[:300]
-            pytest.fail(f"HTTP {resp.status_code} create group failed: {snippet}")
+            body: Any = None
+            try:
+                body = resp.json()
+            except Exception:
+                body = None
 
-        group_id = _extract_group_id(body)
-        assert group_id, f"group id missing in response: {body}"
-        print(f"[create-group] created group_id={group_id}, owner={owner}, members={len(members)}")
+            if not ok:
+                snippet = (resp.text or "")[:300]
+                pytest.fail(f"HTTP {resp.status_code} create group {group_idx}/{group_count} failed: {snippet}")
+
+            group_id = _extract_group_id(body)
+            assert group_id, f"group id missing in response: {body}"
+            created_group_ids.append(group_id)
+            print(
+                "[create-group] "
+                f"{group_idx}/{group_count} group_id={group_id}, owner={owner}, "
+                f"members={len(members)}, member_range={members[0]}..{members[-1]}"
+            )
+
+        print(f"[create-group] created_groups={created_group_ids}")

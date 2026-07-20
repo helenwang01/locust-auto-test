@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import queue
 import random
 import string
@@ -147,6 +148,7 @@ class TcpSingleChatConfig:
     pad: int
     password: str
     message: str
+    message_body: str
     message_multiplier: int
     message_bytes: int
     message_pattern: str
@@ -423,6 +425,46 @@ def _build_message_body(*, base_message: str, multiplier: int, target_bytes: int
     raise RuntimeError("--singlechat-message-pattern must be repeat or random")
 
 
+def _build_instrumented_message(body: str, *, sender: str, peer: str, seq: int) -> tuple[str, dict[str, object]]:
+    del peer
+    ts_ms = int(time.time() * 1000)
+    lt_msg_id = f"{sender}-{seq}-{ts_ms}"
+    meta = {
+        "lt_msg_id": lt_msg_id,
+        "lt_ts_ms": ts_ms,
+    }
+    return json.dumps(
+        {
+            "i": lt_msg_id,
+            "t": ts_ms,
+            "b": body,
+        },
+        ensure_ascii=True,
+        separators=(",", ":"),
+    ), meta
+
+
+def _extract_pressure_meta(text: str) -> dict[str, object] | None:
+    if not text or '"t"' not in text:
+        return None
+    try:
+        payload = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    try:
+        ts_ms = int(payload.get("t", 0))
+    except Exception:
+        return None
+    if ts_ms <= 0:
+        return None
+    return {
+        "lt_msg_id": str(payload.get("i") or ""),
+        "send_ts_ms": ts_ms,
+    }
+
+
 def _client_options(cfg: TcpSingleChatConfig) -> dict[str, object]:
     return {
         "app_key": cfg.app_key,
@@ -525,6 +567,7 @@ def _load_runtime_scenario(environment) -> TcpSingleChatConfig:
             pad=lc.pad,
             password=lc.password,
             message=message,
+            message_body=message,
             message_multiplier=message_multiplier,
             message_bytes=message_bytes,
             message_pattern=message_pattern,
@@ -594,6 +637,7 @@ class TcpSingleChatUser(User):
             self._last_connect_error_at_mono = 0.0
             self._connect_retry_cooldown_s = _CONNECT_RETRY_COOLDOWN_S
             self._metric_q = queue.SimpleQueue()
+            self._send_seq = 0
             self._next_send_at_mono = None
             self._send_enabled_at_mono = None
             self._last_active_sender_report_second = -1
@@ -611,6 +655,7 @@ class TcpSingleChatUser(User):
         self._last_connect_error_at_mono = 0.0
         self._connect_retry_cooldown_s = _CONNECT_RETRY_COOLDOWN_S * (0.8 + 0.4 * random.random())
         self._metric_q: queue.SimpleQueue[tuple[str, float, dict, Optional[Exception]]] = queue.SimpleQueue()
+        self._send_seq = 0
         self._next_send_at_mono: Optional[float] = None
         self._send_enabled_at_mono: Optional[float] = None
         self._last_active_sender_report_second = -1
@@ -636,6 +681,20 @@ class TcpSingleChatUser(User):
                 break
             self._fire_event(name=name, response_time=rt, context=ctx, exception=exc)
 
+    def _on_message_received(self, from_user: str, to_user: str, text: str, msg_id: int) -> None:
+        now_ms = time.time() * 1000.0
+        context = {"from": from_user, "to": to_user, "msg_id": msg_id, "text_len": len(text or "")}
+        self._enqueue_metric("receive_chat", context=context)
+        pressure_meta = _extract_pressure_meta(text)
+        if pressure_meta is None:
+            return
+        send_ts_ms = float(pressure_meta["send_ts_ms"])
+        self._enqueue_metric(
+            "receive_latency",
+            response_time=max(0.0, now_ms - send_ts_ms),
+            context={**context, **pressure_meta},
+        )
+
     def _connect(self):
         if self.client is not None and self.is_online:
             return
@@ -653,10 +712,7 @@ class TcpSingleChatUser(User):
                 response_time=rt_ms if rt_ms is not None else 0.0,
                 context={"meta_id": meta_id, "from": from_user, "to": to_user},
             )
-            client.on_message_received = lambda from_user, to_user, text, msg_id: self._enqueue_metric(
-                "receive_chat",
-                context={"from": from_user, "to": to_user, "msg_id": msg_id, "text_len": len(text or "")},
-            )
+            client.on_message_received = self._on_message_received
 
         def _on_disconnect(reason: str) -> None:
             with _ONLINE_USERS_LOCK:
@@ -702,7 +758,9 @@ class TcpSingleChatUser(User):
                 )
             client.start_receiving(
                 lambda _msg: None,
-                emit_metrics=self.cfg.enable_ack_metrics or self.cfg.enable_receive_metrics,
+                auto_sync_next_key=True,
+                emit_ack_metrics=self.cfg.enable_ack_metrics,
+                emit_receive_metrics=self.cfg.enable_receive_metrics,
             )
         except Exception as exc:
             client.disconnect()
@@ -858,7 +916,22 @@ class TcpSingleChatUser(User):
 
         try:
             self._pace_before_send()
-            self.client.send_message(self.peer, self.cfg.message)
+            self._send_seq += 1
+            message, pressure_meta = _build_instrumented_message(
+                self.cfg.message_body,
+                sender=self.username,
+                peer=self.peer,
+                seq=self._send_seq,
+            )
+            self.client.send_message(self.peer, message)
+            self._fire_event(
+                "send_chat",
+                context={
+                    "user": self.username,
+                    "peer": self.peer,
+                    **pressure_meta,
+                },
+            )
         except Exception as exc:
             self._fire_event("send_error", exception=exc, context={"user": self.username, "peer": self.peer})
             self._disconnect()

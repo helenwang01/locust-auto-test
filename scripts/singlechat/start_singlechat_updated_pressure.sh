@@ -21,6 +21,8 @@ SINGLECHAT_MESSAGE_INTERVAL_S="${SINGLECHAT_MESSAGE_INTERVAL_S:-}"
 SINGLECHAT_MESSAGE_MULTIPLIER="${SINGLECHAT_MESSAGE_MULTIPLIER:-1}"
 SINGLECHAT_MESSAGE_BYTES="${SINGLECHAT_MESSAGE_BYTES:-0}"
 SINGLECHAT_MESSAGE_PATTERN="${SINGLECHAT_MESSAGE_PATTERN:-repeat}"
+ENABLE_ACK_METRICS="${ENABLE_ACK_METRICS:-}"
+ENABLE_RECEIVE_METRICS="${ENABLE_RECEIVE_METRICS:-}"
 SINGLECHAT_ENABLE_LZ4="${SINGLECHAT_ENABLE_LZ4:-}"
 SINGLECHAT_DISABLE_LZ4="${SINGLECHAT_DISABLE_LZ4:-}"
 LONGCONN_MODE="${LONGCONN_MODE:-}"
@@ -64,6 +66,8 @@ Environment:
   SINGLECHAT_MESSAGE_MULTIPLIER=${SINGLECHAT_MESSAGE_MULTIPLIER}
   SINGLECHAT_MESSAGE_BYTES=${SINGLECHAT_MESSAGE_BYTES}
   SINGLECHAT_MESSAGE_PATTERN=${SINGLECHAT_MESSAGE_PATTERN}
+  ENABLE_ACK_METRICS=${ENABLE_ACK_METRICS:-<config>}
+  ENABLE_RECEIVE_METRICS=${ENABLE_RECEIVE_METRICS:-<config>}
   SINGLECHAT_ENABLE_LZ4=${SINGLECHAT_ENABLE_LZ4:-<config>}
   SINGLECHAT_DISABLE_LZ4=${SINGLECHAT_DISABLE_LZ4:-false}
   LONGCONN_MODE=${LONGCONN_MODE:-<config>}
@@ -290,6 +294,12 @@ fi
 if is_enabled "${SINGLECHAT_DISABLE_LZ4}"; then
   SCENE_ARGS+=("--disable-lz4-compression")
 fi
+if is_enabled "${ENABLE_ACK_METRICS}"; then
+  SCENE_ARGS+=("--enable-ack-metrics")
+fi
+if is_enabled "${ENABLE_RECEIVE_METRICS}"; then
+  SCENE_ARGS+=("--enable-receive-metrics")
+fi
 
 echo "[singlechat-run] context=${KUBE_CONTEXT} namespace=${NS}"
 echo "[singlechat-run] master=${MASTER_POD}"
@@ -301,6 +311,7 @@ fi
 echo "[singlechat-run] locustfile=${LOCUSTFILE} csv_prefix=${CSV_PREFIX} csv_full_history=${CSV_FULL_HISTORY}"
 echo "[singlechat-run] singlechat_scene=${LOCUST_SINGLECHAT_SCENE}"
 echo "[singlechat-run] longconn mode=${LONGCONN_MODE:-<config>} host=${LONGCONN_HOST:-<config>} port=${LONGCONN_PORT:-<config>} path=${LONGCONN_PATH:-<config>} use_ssl=${LONGCONN_USE_SSL:-<config>} no_ssl=${LONGCONN_NO_SSL:-false} lz4_enable=${SINGLECHAT_ENABLE_LZ4:-<config>} lz4_disable=${SINGLECHAT_DISABLE_LZ4:-false}"
+echo "[singlechat-run] metrics ack=${ENABLE_ACK_METRICS:-<config>} receive=${ENABLE_RECEIVE_METRICS:-<config>}"
 
 assert_no_existing_locust "$MASTER_POD"
 for pod in "${WORKER_POD_LIST[@]}"; do
