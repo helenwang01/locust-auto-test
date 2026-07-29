@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pressure Console</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div>
+          <h1>Pressure Console</h1>
+          <p>聊天室 / 单聊压测启动控制台</p>
+        </div>
+        <button id="refreshBtn" type="button">刷新状态</button>
+      </header>
+
+      <nav class="tabs" aria-label="scenario">
+        <button class="tab active" data-tab="chatroom" type="button">聊天室</button>
+        <button class="tab" data-tab="singlechat" type="button">单聊</button>
+      </nav>
+
+      <section class="summary-card">
+        <h2>当前场景</h2>
+        <p id="scenarioSummary"></p>
+      </section>
+
+      <section id="chatroomPanel" class="panel active">
+        <form id="chatroomForm" class="grid-form">
+          <input type="hidden" name="kind" value="chatroom" />
+          <label>VU <input name="users" type="number" value="3000" min="1" /></label>
+          <label>启动速率 <input name="spawnRate" type="number" value="100" min="1" /></label>
+          <label>执行时长 <input name="runTime" value="30m" /></label>
+          <label>聊天室数 <input name="roomCount" type="number" value="600" min="1" /></label>
+          <label>每房间用户 <input name="usersPerRoom" type="number" value="5" min="1" /></label>
+          <label>每房间 sender <input name="senderPerRoom" type="number" value="2" min="1" /></label>
+          <label>room_msg_rps <input name="roomMsgRps" type="number" value="1" step="0.1" min="0.001" /><small>updated 场景实际按发送间隔秒控制 RPS</small></label>
+          <label>消息大小 Bytes <input name="chatroomMessageBytes" type="number" value="80" min="0" /></label>
+          <label>递增人数 <input name="chatroomSendStepUsers" type="number" value="100" min="1" /></label>
+          <label>递增间隔秒 <input name="chatroomSendStepIntervalS" type="number" value="30" step="0.1" min="0.001" /></label>
+          <label>最终 sender <input name="chatroomFinalSenders" type="number" value="" placeholder="默认=VU" min="1" /></label>
+          <label>发送间隔秒 <input name="senderMessageIntervalS" type="number" value="1" step="0.01" min="0.001" /><small>优先控制发送频率：RPS = active sender / 发送间隔秒</small></label>
+          <label>自定义 schedule <input name="chatroomSendSchedule" placeholder="如 0:100,30:200" /></label>
+          <label class="check"><input name="chatroomEnableLz4" type="checkbox" checked /> LZ4</label>
+          <label class="check"><input name="enableAckMetrics" type="checkbox" /> ACK 指标</label>
+          <label class="check"><input name="enableReceiveMetrics" type="checkbox" /> 接收指标</label>
+          <div class="actions">
+            <button type="submit">启动聊天室压测</button>
+            <button type="button" data-stop="chatroom">停止聊天室压测</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="singlechatPanel" class="panel">
+        <form id="singlechatForm" class="grid-form">
+          <input type="hidden" name="kind" value="singlechat" />
+          <label>VU <input name="users" type="number" value="1000" min="1" /></label>
+          <label>启动速率 <input name="spawnRate" type="number" value="50" min="1" /></label>
+          <label>执行时长 <input name="runTime" value="30m" /></label>
+          <label>消息大小 Bytes <input name="singlechatMessageBytes" type="number" value="80" min="0" /></label>
+          <label>消息模式
+            <select name="singlechatMessagePattern">
+              <option value="random">random</option>
+              <option value="repeat">repeat</option>
+            </select>
+          </label>
+          <label>递增人数 <input name="singlechatSendStepUsers" type="number" value="100" min="1" /></label>
+          <label>递增间隔秒 <input name="singlechatSendStepIntervalS" type="number" value="120" step="0.1" min="0.001" /></label>
+          <label>发送间隔秒 <input name="singlechatMessageIntervalS" type="number" value="1" step="0.01" min="0.001" /><small>RPS = active sender / 发送间隔秒</small></label>
+          <label>长连接模式
+            <select name="longconnMode">
+              <option value="">配置默认</option>
+              <option value="tcp">tcp</option>
+              <option value="websocket">websocket</option>
+            </select>
+          </label>
+          <label class="check"><input name="singlechatEnableLz4" type="checkbox" checked /> LZ4</label>
+          <label class="check"><input name="enableAckMetrics" type="checkbox" /> ACK 指标</label>
+          <label class="check"><input name="enableReceiveMetrics" type="checkbox" /> 接收指标</label>
+          <div class="actions">
+            <button type="submit">启动单聊压测</button>
+            <button type="button" data-stop="singlechat">停止单聊压测</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="status">
+        <div class="status-head">
+          <h2>运行记录</h2>
+          <span id="message"></span>
+        </div>
+        <div id="runs" class="runs"></div>
+        <pre id="logBox" class="log"></pre>
+      </section>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>

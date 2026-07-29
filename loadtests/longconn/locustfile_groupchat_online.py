@@ -79,6 +79,30 @@ def _(parser):
         help="默认递增时间表每阶间隔秒数",
     )
     parser.add_argument(
+        "--group-send-start-online-users",
+        type=int,
+        default=0,
+        help="达到多少在线用户后开始发消息；0 表示等本次目标用户全部在线后再开始",
+    )
+    parser.add_argument(
+        "--group-target-users",
+        type=int,
+        default=0,
+        help="本次群组压测目标在线用户数；0 表示按 -u/配置推导",
+    )
+    parser.add_argument(
+        "--group-user-ramp-schedule",
+        type=str,
+        default="",
+        help="运行中调整目标用户数的时间表，格式 秒:用户数,秒:用户数；空表示不调整",
+    )
+    parser.add_argument(
+        "--group-user-ramp-spawn-rate",
+        type=float,
+        default=20.0,
+        help="用户数分阶段调整时的拉起速率（用户/秒）",
+    )
+    parser.add_argument(
         "--enable-lz4-compression",
         action="store_true",
         help="启用 transport 级 LZ4 压缩；默认读取 config，传入则强制开启",
@@ -130,8 +154,11 @@ def _keep_running_when_requests_fail(environment, **_kwargs):
     runner = getattr(environment, "runner", None)
     if isinstance(runner, MasterRunner):
         runner.register_message(_MSG_ONLINE_USERS_REPORT, _handle_online_users_report)
+        _start_user_ramp_scheduler(environment)
     elif isinstance(runner, WorkerRunner):
         runner.register_message(_MSG_SEND_START, _handle_send_start)
+    elif isinstance(runner, LocalRunner):
+        _start_user_ramp_scheduler(environment)
 
     gevent.spawn(_online_users_reporter, environment)
 
@@ -165,6 +192,7 @@ class GroupchatScenarioConfig:
     message_pattern: str
     send_schedule: tuple[tuple[float, int], ...]
     max_active_groups: int
+    send_start_online_users: int
     app_key: str
     host: str
     port: int
@@ -214,6 +242,7 @@ _MSG_SEND_START = "groupchat_send_start"
 _SCENARIO_CACHE: GroupchatScenarioConfig | None = None
 _SCENARIO_CACHE_LOCK = threading.Lock()
 _RUN_TARGET_USERS: int | None = None
+_USER_RAMP_GREENLET = None
 
 
 def _fmt_user(prefix: str, idx: int, pad: int) -> str:
@@ -260,6 +289,14 @@ def _target_online_users() -> int:
     return configured_total
 
 
+def _send_start_online_users() -> int:
+    cfg = _SCENARIO_CACHE
+    target_total_users = _target_online_users()
+    if cfg is None or cfg.send_start_online_users < 1:
+        return target_total_users
+    return min(cfg.send_start_online_users, target_total_users)
+
+
 def _total_reported_online_users() -> int:
     with _WORKER_ONLINE_COUNTS_LOCK:
         return sum(_WORKER_ONLINE_COUNTS.values())
@@ -289,12 +326,13 @@ def _enable_send_start(environment: Any, *, online_users: int, target_total_user
 def _maybe_broadcast_send_start(environment: Any) -> None:
     runner = getattr(environment, "runner", None)
     target_total_users = _target_online_users()
+    send_start_online_users = _send_start_online_users()
     if target_total_users < 1 or _SEND_START_EVENT.is_set():
         return
 
     if isinstance(runner, MasterRunner):
         online_users = _total_reported_online_users()
-        if online_users >= target_total_users:
+        if online_users >= send_start_online_users:
             _enable_send_start(
                 environment,
                 online_users=online_users,
@@ -306,12 +344,13 @@ def _maybe_broadcast_send_start(environment: Any) -> None:
                 data={
                     "online_users": online_users,
                     "target_total_users": target_total_users,
+                    "send_start_online_users": send_start_online_users,
                     "ts_ms": int(time.time() * 1000),
                 },
             )
     elif isinstance(runner, LocalRunner):
         online_users = _local_online_users_count()
-        if online_users >= target_total_users:
+        if online_users >= send_start_online_users:
             _enable_send_start(
                 environment,
                 online_users=online_users,
@@ -332,6 +371,7 @@ def _online_users_reporter(environment: Any) -> None:
                     data={
                         "online_users": _local_online_users_count(),
                         "target_total_users": _target_online_users(),
+                        "send_start_online_users": _send_start_online_users(),
                         "ts_ms": int(time.time() * 1000),
                     },
                 )
@@ -394,6 +434,83 @@ def _parse_send_schedule(raw: str) -> tuple[tuple[float, int], ...]:
         raise RuntimeError("--group-send-schedule 至少需要一个阶梯")
     points.sort(key=lambda p: p[0])
     return tuple(points)
+
+
+def _parse_user_ramp_schedule(raw: str) -> tuple[tuple[float, int], ...]:
+    text = str(raw or "").strip()
+    if not text:
+        return ()
+
+    points: list[tuple[float, int]] = []
+    for item in text.split(","):
+        part = item.strip()
+        if not part:
+            continue
+        offset_raw, sep, count_raw = part.partition(":")
+        if not sep:
+            raise RuntimeError(f"--group-user-ramp-schedule 格式错误: {part}，应为 秒:用户数")
+        offset_s = _parse_duration_s(offset_raw, "--group-user-ramp-schedule")
+        try:
+            count = int(str(count_raw).strip())
+        except ValueError as exc:
+            raise RuntimeError(f"--group-user-ramp-schedule 用户数格式错误: {part}") from exc
+        if count < 1:
+            raise RuntimeError(f"--group-user-ramp-schedule 用户数必须 >= 1，当前={part}")
+        points.append((offset_s, count))
+
+    points.sort(key=lambda p: p[0])
+    return tuple(points)
+
+
+def _start_user_ramp_scheduler(environment: Any) -> None:
+    global _USER_RAMP_GREENLET
+    if _USER_RAMP_GREENLET is not None:
+        return
+
+    runner = getattr(environment, "runner", None)
+    if not isinstance(runner, (LocalRunner, MasterRunner)):
+        return
+
+    parsed = getattr(environment, "parsed_options", None)
+    if parsed is None:
+        return
+
+    schedule = _parse_user_ramp_schedule(getattr(parsed, "group_user_ramp_schedule", ""))
+    if not schedule:
+        return
+
+    spawn_rate = float(getattr(parsed, "group_user_ramp_spawn_rate", 20.0) or 20.0)
+    if spawn_rate <= 0:
+        raise RuntimeError("--group-user-ramp-spawn-rate 必须 > 0")
+
+    def _run() -> None:
+        start_mono = time.monotonic()
+        for offset_s, target_users in schedule:
+            delay_s = offset_s - (time.monotonic() - start_mono)
+            if delay_s > 0:
+                gevent_sleep(delay_s)
+            try:
+                runner.start(user_count=target_users, spawn_rate=spawn_rate)
+            except Exception as exc:
+                events.request.fire(
+                    request_type="im",
+                    name="group_user_ramp_error",
+                    response_time=0.0,
+                    response_length=0,
+                    exception=exc,
+                    context={"target_users": target_users, "spawn_rate": spawn_rate, "offset_s": offset_s},
+                )
+                return
+            events.request.fire(
+                request_type="im",
+                name="group_user_ramp",
+                response_time=float(target_users),
+                response_length=0,
+                exception=None,
+                context={"target_users": target_users, "spawn_rate": spawn_rate, "offset_s": offset_s},
+            )
+
+    _USER_RAMP_GREENLET = gevent.spawn(_run)
 
 
 def _build_default_send_schedule(*, group_count: int, step_groups: int, step_interval_s: float) -> tuple[tuple[float, int], ...]:
@@ -554,6 +671,8 @@ def _load_runtime_scenario(environment) -> GroupchatScenarioConfig:
         send_schedule_raw = str(getattr(parsed, "group_send_schedule", "") or "").strip()
         send_step_groups = int(getattr(parsed, "group_send_step_groups", 0) or 0)
         send_step_interval_s = float(getattr(parsed, "group_send_step_interval_s", 300.0) or 300.0)
+        send_start_online_users = int(getattr(parsed, "group_send_start_online_users", 0) or 0)
+        group_target_users = int(getattr(parsed, "group_target_users", 0) or 0)
         msg = str(getattr(parsed, "group_message", "") or "").strip()
         enable_receive_metrics = bool(getattr(parsed, "enable_receive_metrics", False))
         enable_ack_metrics = bool(getattr(parsed, "enable_ack_metrics", False))
@@ -588,6 +707,10 @@ def _load_runtime_scenario(environment) -> GroupchatScenarioConfig:
             raise RuntimeError("--group-send-step-groups 必须 >= 0")
         if send_step_interval_s <= 0:
             raise RuntimeError("--group-send-step-interval-s 必须 > 0")
+        if send_start_online_users < 0:
+            raise RuntimeError("--group-send-start-online-users 必须 >= 0")
+        if group_target_users < 0:
+            raise RuntimeError("--group-target-users 必须 >= 0")
         send_schedule = (
             _parse_send_schedule(send_schedule_raw)
             if send_schedule_raw
@@ -608,7 +731,12 @@ def _load_runtime_scenario(environment) -> GroupchatScenarioConfig:
             pattern=message_pattern,
         )
         group_ids = _build_group_ids(group_seed_raw, group_count)
-        _RUN_TARGET_USERS = cli_num_users(environment)
+        configured_total = group_count * online_members_per_group
+        cli_users = cli_num_users(environment)
+        if group_target_users >= 1:
+            _RUN_TARGET_USERS = min(group_target_users, configured_total)
+        else:
+            _RUN_TARGET_USERS = cli_users
         enable_lz4_compression = bool(lc.enable_lz4_compression)
         if enable_lz4_cli:
             enable_lz4_compression = True
@@ -633,6 +761,7 @@ def _load_runtime_scenario(environment) -> GroupchatScenarioConfig:
             message_pattern=message_pattern,
             send_schedule=send_schedule,
             max_active_groups=max_active_groups,
+            send_start_online_users=send_start_online_users,
             app_key=lc.app_key,
             host=host,
             port=port,
@@ -872,6 +1001,7 @@ class GroupchatOnlineUser(User):
             "online_members_per_group": self.cfg.online_members_per_group,
             "sender_per_group": self.cfg.sender_per_group,
             "group_msg_rps": self.cfg.group_msg_rps,
+            "send_start_online_users": _send_start_online_users(),
         }
 
         if current_online_users >= self._ring_total:
@@ -897,6 +1027,7 @@ class GroupchatOnlineUser(User):
                 "group_count": self.cfg.group_count,
                 "group_msg_rps": self.cfg.group_msg_rps,
                 "sender_per_group": self.cfg.sender_per_group,
+                "send_start_online_users": _send_start_online_users(),
             },
         )
 

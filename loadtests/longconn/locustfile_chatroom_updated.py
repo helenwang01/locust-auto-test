@@ -42,6 +42,12 @@ def _(parser):
     parser.add_argument("--chatroom-message", type=str, default="", help="聊天室消息正文，空则使用 config 中默认")
     parser.add_argument("--chatroom-message-kb", type=int, default=0, help="聊天室消息倍数；0 表示使用 1 份原始 message，N 表示重复 N 份原始 message")
     parser.add_argument(
+        "--chatroom-message-bytes",
+        type=int,
+        default=0,
+        help="生成指定 UTF-8 字节数的文本消息；>0 时覆盖 --chatroom-message-kb",
+    )
+    parser.add_argument(
         "--chatroom-send-schedule",
         type=str,
         default="0:10,600:15,1200:20",
@@ -130,6 +136,7 @@ class ChatroomScenarioConfig:
     password: str
     message: str
     message_kb: float
+    message_bytes: int
     app_key: str
     host: str
     port: int
@@ -328,6 +335,26 @@ def _repeat_message_body(base: str, multiplier: int) -> str:
     return base * multiplier
 
 
+def _repeat_to_bytes(seed: str, target_bytes: int) -> str:
+    if target_bytes < 1:
+        raise RuntimeError("--chatroom-message-bytes 必须 >= 1")
+    seed_bytes = seed.encode("utf-8")
+    if not seed_bytes:
+        raise RuntimeError("message seed must not be empty")
+    repeats = (target_bytes // len(seed_bytes)) + 2
+    return (seed * repeats).encode("utf-8")[:target_bytes].decode("utf-8", errors="ignore")
+
+
+def _fit_to_bytes(prefix: str, suffix: str, target_bytes: int) -> str:
+    if target_bytes < 1:
+        raise RuntimeError("--chatroom-message-bytes 必须 >= 1")
+    suffix_bytes = suffix.encode("utf-8")
+    if len(suffix_bytes) >= target_bytes:
+        return suffix_bytes[-target_bytes:].decode("utf-8", errors="ignore")
+    prefix_target = target_bytes - len(suffix_bytes)
+    return _repeat_to_bytes(prefix or "x", prefix_target) + suffix
+
+
 def _maybe_broadcast_send_start(environment: Any) -> None:
     runner = getattr(environment, "runner", None)
     target_total_users = _target_online_users()
@@ -436,6 +463,7 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
         sender_per_room_raw = getattr(parsed, "sender_per_room", None)
         room_msg_rps_raw = getattr(parsed, "room_msg_rps", None)
         message_kb_raw = getattr(parsed, "chatroom_message_kb", 0.0)
+        message_bytes_raw = getattr(parsed, "chatroom_message_bytes", 0)
         send_schedule_raw = getattr(parsed, "chatroom_send_schedule", "0:10,600:15,1200:20")
         sender_message_interval_raw = getattr(parsed, "sender_message_interval_s", 1.0)
         enable_receive_metrics = bool(getattr(parsed, "enable_receive_metrics", False))
@@ -451,6 +479,7 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
         sender_per_room = int(cr.sender_per_room) if _is_blank(sender_per_room_raw) else int(sender_per_room_raw)
         room_msg_rps = float(cr.room_msg_rps) if _is_blank(room_msg_rps_raw) else float(room_msg_rps_raw)
         message_kb = int(message_kb_raw or 0)
+        message_bytes = int(message_bytes_raw or 0)
         sender_message_interval_s = float(sender_message_interval_raw)
         send_schedule = _parse_send_schedule(send_schedule_raw)
         msg = str(getattr(parsed, "chatroom_message", "") or "").strip()
@@ -465,10 +494,16 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             raise RuntimeError("--room-msg-rps 必须 > 0")
         if message_kb < 0:
             raise RuntimeError("--chatroom-message-kb 必须 >= 0")
+        if message_bytes < 0:
+            raise RuntimeError("--chatroom-message-bytes 必须 >= 0")
         if sender_message_interval_s <= 0:
             raise RuntimeError("--sender-message-interval-s 必须 > 0")
 
-        message = _repeat_message_body(msg or cr.message or lc.message, message_kb)
+        base_message = msg or cr.message or lc.message
+        if message_bytes > 0:
+            message = _repeat_to_bytes(base_message or "hello", message_bytes)
+        else:
+            message = _repeat_message_body(base_message, message_kb)
         room_ids = _build_room_ids(_SEED.room_id, room_count)
         _RUN_TARGET_USERS = cli_num_users(environment)
         enable_lz4_compression = bool(lc.enable_lz4_compression)
@@ -490,6 +525,7 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             password=_SEED.user_password,
             message=message,
             message_kb=message_kb,
+            message_bytes=message_bytes,
             app_key=lc.app_key,
             host=lc.host,
             port=lc.port,
@@ -766,6 +802,7 @@ class ChatroomOnlineUser(User):
                 "sender_message_interval_s": self.cfg.task_interval_s,
                 "peak_target_rps": peak_target_rps,
                 "message_kb": self.cfg.message_kb,
+                "configured_message_bytes": self.cfg.message_bytes,
                 "message_bytes": _utf8_size(self.cfg.message),
             },
         )
@@ -781,6 +818,8 @@ class ChatroomOnlineUser(User):
         self._send_seq += 1
         global_seq = ((self._send_seq - 1) * self.cfg.max_active_senders) + self.sender_rank
         meta = f" seq={global_seq} local_seq={self._send_seq} sender_rank={self.sender_rank} ts_ms={int(time.time() * 1000)}"
+        if self.cfg.message_bytes > 0:
+            return _fit_to_bytes(self.cfg.message, meta, self.cfg.message_bytes)
         return f"{self.cfg.message}{meta}"
 
     def on_start(self):

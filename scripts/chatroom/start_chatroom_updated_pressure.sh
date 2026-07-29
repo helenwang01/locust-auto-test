@@ -14,9 +14,15 @@ CSV_PREFIX="${CSV_PREFIX:-/tmp/logs/chatroom_updated}"
 CSV_FULL_HISTORY="${CSV_FULL_HISTORY:-true}"
 ENABLE_ACK_METRICS="${ENABLE_ACK_METRICS:-false}"
 ENABLE_RECEIVE_METRICS="${ENABLE_RECEIVE_METRICS:-false}"
-CHATROOM_SEND_SCHEDULE="${CHATROOM_SEND_SCHEDULE:-0:10,600:15,1200:20}"
+CHATROOM_SEND_SCHEDULE="${CHATROOM_SEND_SCHEDULE:-}"
+CHATROOM_SEND_STEP_USERS="${CHATROOM_SEND_STEP_USERS:-100}"
+CHATROOM_SEND_STEP_INTERVAL_S="${CHATROOM_SEND_STEP_INTERVAL_S:-60}"
+CHATROOM_FINAL_SENDERS="${CHATROOM_FINAL_SENDERS:-}"
 SENDER_MESSAGE_INTERVAL_S="${SENDER_MESSAGE_INTERVAL_S:-1.0}"
 CHATROOM_MESSAGE_KB="${CHATROOM_MESSAGE_KB:-0}"
+CHATROOM_MESSAGE_BYTES="${CHATROOM_MESSAGE_BYTES:-80}"
+CHATROOM_ENABLE_LZ4="${CHATROOM_ENABLE_LZ4:-true}"
+CHATROOM_DISABLE_LZ4="${CHATROOM_DISABLE_LZ4:-false}"
 
 USERS="${1:-30000}"
 SPAWN_RATE="${2:-100}"
@@ -77,9 +83,15 @@ Environment:
   CSV_FULL_HISTORY=${CSV_FULL_HISTORY}
   ENABLE_ACK_METRICS=${ENABLE_ACK_METRICS}
   ENABLE_RECEIVE_METRICS=${ENABLE_RECEIVE_METRICS}
-  CHATROOM_SEND_SCHEDULE=${CHATROOM_SEND_SCHEDULE}
+  CHATROOM_SEND_SCHEDULE=${CHATROOM_SEND_SCHEDULE:-<auto>}
+  CHATROOM_SEND_STEP_USERS=${CHATROOM_SEND_STEP_USERS}
+  CHATROOM_SEND_STEP_INTERVAL_S=${CHATROOM_SEND_STEP_INTERVAL_S}
+  CHATROOM_FINAL_SENDERS=${CHATROOM_FINAL_SENDERS:-<USERS>}
   SENDER_MESSAGE_INTERVAL_S=${SENDER_MESSAGE_INTERVAL_S}
   CHATROOM_MESSAGE_KB=${CHATROOM_MESSAGE_KB}
+  CHATROOM_MESSAGE_BYTES=${CHATROOM_MESSAGE_BYTES}
+  CHATROOM_ENABLE_LZ4=${CHATROOM_ENABLE_LZ4}
+  CHATROOM_DISABLE_LZ4=${CHATROOM_DISABLE_LZ4}
 EOF
 }
 
@@ -96,6 +108,32 @@ run_exec() {
 
 if [[ "${WORKER_PROCESSES_PER_POD}" -lt 1 ]]; then
   echo "[chatroom-updated-run] worker_processes_per_pod must be >= 1" >&2
+  exit 1
+fi
+if ! [[ "${CHATROOM_SEND_STEP_USERS}" =~ ^[0-9]+$ ]] || [[ "${CHATROOM_SEND_STEP_USERS}" -lt 1 ]]; then
+  echo "[chatroom-updated-run] chatroom_send_step_users must be an integer >= 1" >&2
+  exit 1
+fi
+if ! python3 - "$CHATROOM_SEND_STEP_INTERVAL_S" <<'PY'
+import sys
+try:
+    value = float(sys.argv[1])
+except Exception:
+    raise SystemExit(1)
+raise SystemExit(0 if value > 0 else 1)
+PY
+then
+  echo "[chatroom-updated-run] chatroom_send_step_interval_s must be a number > 0" >&2
+  exit 1
+fi
+if [[ -n "${CHATROOM_FINAL_SENDERS}" ]]; then
+  if ! [[ "${CHATROOM_FINAL_SENDERS}" =~ ^[0-9]+$ ]] || [[ "${CHATROOM_FINAL_SENDERS}" -lt 1 ]]; then
+    echo "[chatroom-updated-run] chatroom_final_senders must be an integer >= 1" >&2
+    exit 1
+  fi
+fi
+if ! [[ "${CHATROOM_MESSAGE_BYTES}" =~ ^[0-9]+$ ]]; then
+  echo "[chatroom-updated-run] chatroom_message_bytes must be an integer >= 0" >&2
   exit 1
 fi
 
@@ -138,6 +176,40 @@ if (( USERS % EXPECT_WORKERS != 0 )); then
   LOCUST_USERS=$(( ((USERS + EXPECT_WORKERS - 1) / EXPECT_WORKERS) * EXPECT_WORKERS ))
 fi
 
+build_send_schedule() {
+  local final_senders="$1"
+  local step_users="$2"
+  local step_interval_s="$3"
+  python3 - "$final_senders" "$step_users" "$step_interval_s" <<'PY'
+import sys
+
+final_senders = int(sys.argv[1])
+step_users = int(sys.argv[2])
+step_interval_s = float(sys.argv[3])
+
+points = []
+current = step_users
+offset = 0.0
+while current < final_senders:
+    points.append((offset, current))
+    current += step_users
+    offset += step_interval_s
+points.append((offset, final_senders))
+
+def fmt_offset(value: float) -> str:
+    return str(int(value)) if value.is_integer() else str(value)
+
+print(",".join(f"{fmt_offset(offset)}:{count}" for offset, count in points))
+PY
+}
+
+if [[ -z "${CHATROOM_FINAL_SENDERS}" ]]; then
+  CHATROOM_FINAL_SENDERS="${USERS}"
+fi
+if [[ -z "${CHATROOM_SEND_SCHEDULE}" ]]; then
+  CHATROOM_SEND_SCHEDULE="$(build_send_schedule "${CHATROOM_FINAL_SENDERS}" "${CHATROOM_SEND_STEP_USERS}" "${CHATROOM_SEND_STEP_INTERVAL_S}")"
+fi
+
 RUNTIME_ARGS=()
 if is_enabled "$ENABLE_ACK_METRICS"; then
   RUNTIME_ARGS+=("--enable-ack-metrics")
@@ -148,6 +220,13 @@ fi
 RUNTIME_ARGS+=("--chatroom-send-schedule" "${CHATROOM_SEND_SCHEDULE}")
 RUNTIME_ARGS+=("--sender-message-interval-s" "${SENDER_MESSAGE_INTERVAL_S}")
 RUNTIME_ARGS+=("--chatroom-message-kb" "${CHATROOM_MESSAGE_KB}")
+RUNTIME_ARGS+=("--chatroom-message-bytes" "${CHATROOM_MESSAGE_BYTES}")
+if is_enabled "$CHATROOM_ENABLE_LZ4"; then
+  RUNTIME_ARGS+=("--enable-lz4-compression")
+fi
+if is_enabled "$CHATROOM_DISABLE_LZ4"; then
+  RUNTIME_ARGS+=("--disable-lz4-compression")
+fi
 
 SCENE_ARGS=(
   "--room-count" "${ROOM_COUNT}"
@@ -168,7 +247,7 @@ echo "[chatroom-updated-run] users=${USERS} spawn_rate=${SPAWN_RATE} run_time=${
 if [[ "${LOCUST_USERS}" != "${USERS}" ]]; then
   echo "[chatroom-updated-run] locust_users=${LOCUST_USERS} effective_users=${USERS} surplus_users=$((LOCUST_USERS - USERS))"
 fi
-echo "[chatroom-updated-run] locustfile=${LOCUSTFILE} csv_prefix=${CSV_PREFIX} ack_metrics=${ENABLE_ACK_METRICS} receive_metrics=${ENABLE_RECEIVE_METRICS} send_schedule=${CHATROOM_SEND_SCHEDULE} sender_interval_s=${SENDER_MESSAGE_INTERVAL_S} message_kb=${CHATROOM_MESSAGE_KB}"
+echo "[chatroom-updated-run] locustfile=${LOCUSTFILE} csv_prefix=${CSV_PREFIX} ack_metrics=${ENABLE_ACK_METRICS} receive_metrics=${ENABLE_RECEIVE_METRICS} send_schedule=${CHATROOM_SEND_SCHEDULE} send_step_users=${CHATROOM_SEND_STEP_USERS} send_step_interval_s=${CHATROOM_SEND_STEP_INTERVAL_S} final_senders=${CHATROOM_FINAL_SENDERS} sender_interval_s=${SENDER_MESSAGE_INTERVAL_S} message_kb=${CHATROOM_MESSAGE_KB} message_bytes=${CHATROOM_MESSAGE_BYTES} lz4_enable=${CHATROOM_ENABLE_LZ4} lz4_disable=${CHATROOM_DISABLE_LZ4}"
 
 worker_pids=()
 for pod in "${WORKER_POD_LIST[@]}"; do
