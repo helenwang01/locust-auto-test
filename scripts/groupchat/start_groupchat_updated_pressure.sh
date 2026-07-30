@@ -65,7 +65,19 @@ else
     fi
     POSITIONAL_COUNT=$((POSITIONAL_COUNT + 1))
   done
-  if [[ "$POSITIONAL_COUNT" -eq 8 ]]; then
+  if [[ "$POSITIONAL_COUNT" -eq 0 ]]; then
+    set -- \
+      "${GROUPCHAT_USERS}" \
+      "${GROUPCHAT_SPAWN_RATE}" \
+      "${GROUPCHAT_RUN_TIME}" \
+      "${GROUPCHAT_GROUP_COUNT}" \
+      "${GROUPCHAT_MEMBERS_PER_GROUP}" \
+      "${GROUPCHAT_ONLINE_RATIO}" \
+      "${GROUPCHAT_SENDER_PER_GROUP}" \
+      "${GROUPCHAT_MSG_RPS}" \
+      "${GROUPCHAT_EXPECT_WORKERS}" \
+      "$@"
+  elif [[ "$POSITIONAL_COUNT" -eq 8 ]]; then
     set -- "${@:1:8}" "${GROUPCHAT_EXPECT_WORKERS}" "${@:9}"
   fi
 fi

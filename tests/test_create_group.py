@@ -5,6 +5,7 @@ Pytest: create groups and batch-add members via REST (real HTTP).
 """
 
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -12,6 +13,7 @@ import requests
 
 
 GROUP_MEMBER_BATCH_SIZE = 100
+GROUP_MEMBER_ADD_CONCURRENCY = 8
 
 
 def _extract_group_id(resp_json: Any) -> Optional[str]:
@@ -58,7 +60,7 @@ class TestCreateGroup:
         created_group_ids: List[str] = []
 
         for group_idx in range(1, group_count + 1):
-            group_custom_id = f"group_{group_idx}"
+            group_custom_id = f"big_group_{group_idx}"
             start_idx = ((group_idx - 1) * members_per_group) + 1
             owner = f"{data_seed_config.user_prefix}{start_idx}"
             member_start_idx = start_idx + 1
@@ -116,7 +118,8 @@ class TestCreateGroup:
             created_group_ids.append(group_id)
             added_count = 0
             batches = _chunks(members_to_add, GROUP_MEMBER_BATCH_SIZE)
-            for batch_idx, batch_members in enumerate(batches, start=1):
+
+            def add_members_batch(batch_idx: int, batch_members: List[str]) -> int:
                 add_payload = {"usernames": batch_members}
                 add_path = f"/chatgroups/{group_id}/users/"
                 try:
@@ -127,19 +130,33 @@ class TestCreateGroup:
                         timeout=timeout,
                     )
                 except requests.RequestException as e:
-                    pytest.fail(
-                        f"Request error while adding group members "
+                    raise AssertionError(
+                        "Request error while adding group members "
                         f"{group_idx}/{group_count} batch {batch_idx}/{len(batches)}: {e}"
-                    )
+                    ) from e
 
                 add_ok = 200 <= add_resp.status_code < 300
                 if not add_ok:
                     snippet = (add_resp.text or "")[:300]
-                    pytest.fail(
+                    raise AssertionError(
                         f"HTTP {add_resp.status_code} add members to group {group_id} "
                         f"batch {batch_idx}/{len(batches)} failed: {snippet}"
                     )
-                added_count += len(batch_members)
+                return len(batch_members)
+
+            max_workers = min(GROUP_MEMBER_ADD_CONCURRENCY, len(batches)) or 1
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = {
+                    executor.submit(add_members_batch, batch_idx, batch_members): (batch_idx, batch_members)
+                    for batch_idx, batch_members in enumerate(batches, start=1)
+                }
+                for future in as_completed(futures):
+                    batch_idx, batch_members = futures[future]
+                    try:
+                        batch_added = future.result()
+                    except AssertionError as e:
+                        pytest.fail(str(e))
+                    added_count += batch_added
                 print(
                     "[add-group-members] "
                     f"{group_idx}/{group_count} group_id={group_id}, "
