@@ -39,6 +39,14 @@ def _chunks(items: List[str], size: int) -> List[List[str]]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
+def _build_group_ids(seed_group_id: str, group_count: int) -> List[str]:
+    seed = str(seed_group_id or "").strip() or "group_1"
+    if seed.endswith("_1"):
+        prefix = seed[:-1]
+        return [f"{prefix}{i}" for i in range(1, group_count + 1)]
+    return [f"group_{i}" for i in range(1, group_count + 1)]
+
+
 @pytest.mark.create_group
 class TestCreateGroup:
     def test_create_one_group_with_200_members(self, data_seed_config, rest_client):
@@ -51,16 +59,16 @@ class TestCreateGroup:
 
         for group_idx in range(1, group_count + 1):
             group_custom_id = f"group_{group_idx}"
-            start_idx = ((group_idx - 1) * (members_per_group + 1)) + 1
+            start_idx = ((group_idx - 1) * members_per_group) + 1
             owner = f"{data_seed_config.user_prefix}{start_idx}"
             member_start_idx = start_idx + 1
-            member_end_idx = member_start_idx + members_per_group
+            member_end_idx = member_start_idx + members_per_group - 1
             members: List[str] = [
                 f"{data_seed_config.user_prefix}{i}" for i in range(member_start_idx, member_end_idx)
             ]
             admins: List[str] = []
             members_to_add = members
-            assert len(members) == members_per_group
+            assert len(members) == members_per_group - 1
             assert owner not in members
 
             title = f"测试test{int(time.time())}-{group_idx}"
@@ -141,8 +149,35 @@ class TestCreateGroup:
             print(
                 "[create-group] "
                 f"{group_idx}/{group_count} groupid={group_custom_id}, group_id={group_id}, owner={owner}, "
-                f"admin={admins}, expected_members={len(members)}, "
-                f"batch_added={added_count}, member_range={members[0]}..{members[-1]}"
+                f"admin={admins}, expected_total_users={members_per_group}, "
+                f"batch_added={added_count}, member_range={members[0] if members else '-'}..{members[-1] if members else '-'}"
             )
 
         print(f"[create-group] created_groups={created_group_ids}")
+
+    def test_delete_groups_by_group_count(self, data_seed_config, rest_client):
+        group_count = data_seed_config.group_count
+        assert group_count >= 1
+        timeout = data_seed_config.user_timeout_s
+        group_ids = _build_group_ids(data_seed_config.group_id, group_count)
+
+        deleted_group_ids: List[str] = []
+        for idx, group_id in enumerate(group_ids, start=1):
+            path = f"/chatgroups/{group_id}"
+            try:
+                resp = rest_client.request("DELETE", path, data="", timeout=timeout)
+            except requests.RequestException as e:
+                pytest.fail(f"Request error while deleting group {idx}/{group_count} {group_id}: {e}")
+
+            ok = 200 <= resp.status_code < 300
+            if not ok:
+                snippet = (resp.text or "")[:300]
+                pytest.fail(
+                    f"HTTP {resp.status_code} delete group {idx}/{group_count} "
+                    f"{group_id} failed: {snippet}"
+                )
+
+            deleted_group_ids.append(group_id)
+            print(f"[delete-group] {idx}/{group_count} group_id={group_id}")
+
+        print(f"[delete-group] deleted_groups={deleted_group_ids}")

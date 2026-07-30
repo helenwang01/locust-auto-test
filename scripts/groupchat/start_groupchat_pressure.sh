@@ -201,6 +201,9 @@ if [[ "$LOCUST_INITIAL_USERS" -gt "$USERS" ]]; then
 fi
 
 LOCUST_USERS="${LOCUST_INITIAL_USERS}"
+if [[ "${LOCUST_INITIAL_USERS}" == "${USERS}" ]]; then
+  LOCUST_USERS=$(( ((USERS + EXPECT_WORKERS - 1) / EXPECT_WORKERS) * EXPECT_WORKERS ))
+fi
 
 CSV_ARGS=("--csv" "$CSV_PREFIX")
 if is_enabled "$CSV_FULL_HISTORY"; then
@@ -225,6 +228,9 @@ echo "[groupchat-run] master=${MASTER_POD}"
 echo "[groupchat-run] workers=${WORKER_POD_LIST[*]}"
 echo "[groupchat-run] users=${USERS} initial_users=${LOCUST_INITIAL_USERS} spawn_rate=${SPAWN_RATE} run_time=${RUN_TIME} groups=${GROUP_COUNT} members_per_group=${MEMBERS_PER_GROUP} online_ratio=${ONLINE_RATIO} online_members_per_group=${TARGET_ONLINE_PER_GROUP} sender_per_group=${SENDER_PER_GROUP} group_msg_rps=${GROUP_MSG_RPS} target_send_rps=${TARGET_SEND_RPS} message_multiplier=${MESSAGE_MULTIPLIER} expect_workers=${EXPECT_WORKERS} worker_processes_per_pod=${WORKER_PROCESSES_PER_POD} worker_pods=${#WORKER_POD_LIST[@]}"
 echo "[groupchat-run] locust_users=${LOCUST_USERS} target_users=${LOCUST_TARGET_USERS}"
+if [[ "${LOCUST_USERS}" != "${LOCUST_TARGET_USERS}" ]]; then
+  echo "[groupchat-run] effective_users=${LOCUST_TARGET_USERS} surplus_users=$((LOCUST_USERS - LOCUST_TARGET_USERS))"
+fi
 echo "[groupchat-run] locustfile=${LOCUSTFILE} csv_prefix=${CSV_PREFIX} csv_full_history=${CSV_FULL_HISTORY}"
 
 assert_no_existing_locust "$MASTER_POD"
