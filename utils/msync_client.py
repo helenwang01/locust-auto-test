@@ -80,6 +80,8 @@ class MsyncClient:
 
         # pending send tracking: meta_id -> t_send_ms
         self._pending: Dict[int, float] = {}
+        self._syncing_notice_queues: set[str] = set()
+        self._syncing_notice_queues_lock = threading.Lock()
 
         # last login diagnostics
         self.last_login_error_code: Optional[int] = None
@@ -101,6 +103,29 @@ class MsyncClient:
         self.logger.setLevel(logging.DEBUG if getattr(options, "debug_mode", False) else logging.INFO)
         if getattr(options, "enable_console_log", True) and not any(isinstance(h, logging.StreamHandler) for h in self.logger.handlers):
             self.logger.addHandler(logging.StreamHandler())
+
+    def _queue_key(self, queue_jid: jid_pb2.JID) -> str:
+        return "|".join(
+            [
+                str(getattr(queue_jid, "app_key", "")),
+                str(getattr(queue_jid, "domain", "")),
+                str(getattr(queue_jid, "name", "")),
+                str(getattr(queue_jid, "client_resource", "")),
+            ]
+        )
+
+    def _mark_notice_queue_syncing(self, queue_jid: jid_pb2.JID) -> bool:
+        key = self._queue_key(queue_jid)
+        with self._syncing_notice_queues_lock:
+            if key in self._syncing_notice_queues:
+                return False
+            self._syncing_notice_queues.add(key)
+            return True
+
+    def _clear_notice_queue_syncing(self, queue_jid: jid_pb2.JID) -> None:
+        key = self._queue_key(queue_jid)
+        with self._syncing_notice_queues_lock:
+            self._syncing_notice_queues.discard(key)
 
     # --------------- transport ---------------
     def connect(self, ip: Optional[str] = None, port: Optional[int] = None,
@@ -792,6 +817,8 @@ class MsyncClient:
                     try:
                         notice = msync_pb2.CommNotice()
                         notice.ParseFromString(msg.payload)
+                        if not self._mark_notice_queue_syncing(notice.queue):
+                            continue
                         ul = msync_pb2.CommSyncUL()
                         ul.queue.CopyFrom(notice.queue)
                         ms = msync_pb2.MSync()
@@ -888,6 +915,12 @@ class MsyncClient:
             dl.ParseFromString(ms.payload)
         except Exception:
             return
+
+        try:
+            if dl.HasField("queue"):
+                self._clear_notice_queue_syncing(dl.queue)
+        except Exception:
+            pass
 
         try:
             if auto_sync_next_key and dl.HasField("next_key") and dl.next_key != 0 and dl.HasField("queue"):
