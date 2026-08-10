@@ -18,6 +18,9 @@ GROUPCHAT_SENDER_RPS_START="${GROUPCHAT_SENDER_RPS_START:-1}"
 GROUPCHAT_SENDER_RPS_STEP="${GROUPCHAT_SENDER_RPS_STEP:-1}"
 GROUPCHAT_SENDER_RPS_STEP_INTERVAL_S="${GROUPCHAT_SENDER_RPS_STEP_INTERVAL_S:-300}"
 GROUPCHAT_SENDER_RPS_SCHEDULE="${GROUPCHAT_SENDER_RPS_SCHEDULE:-}"
+GROUPCHAT_SEND_SCHEDULE="${GROUPCHAT_SEND_SCHEDULE:-}"
+GROUPCHAT_SEND_STEP_GROUPS="${GROUPCHAT_SEND_STEP_GROUPS:-0}"
+GROUPCHAT_SEND_STEP_INTERVAL_S="${GROUPCHAT_SEND_STEP_INTERVAL_S:-300}"
 GROUPCHAT_MESSAGE_BYTES="${GROUPCHAT_MESSAGE_BYTES:-80}"
 GROUPCHAT_MESSAGE_PATTERN="${GROUPCHAT_MESSAGE_PATTERN:-random}"
 GROUPCHAT_MESSAGE="${GROUPCHAT_MESSAGE:-}"
@@ -44,6 +47,7 @@ Examples:
   $0 10 100 30m 1 4
   GROUPCHAT_SENDER_RPS_STEP_INTERVAL_S=60 $0 10 100 30m 1 4
   GROUPCHAT_SENDER_RPS_SCHEDULE=0:1,300:2,600:3,900:4 $0 10 100 30m 1 4
+  GROUPCHAT_SEND_SCHEDULE=0:2 $0 10 100 30m 1 4
   GROUPCHAT_MESSAGE_BYTES=1024 GROUPCHAT_MESSAGE_PATTERN=random $0 10 100 30m 2 4
   LONGCONN_MODE=websocket LONGCONN_PATH=/im LONGCONN_NO_SSL=true $0 10 100 30m 1 4
 
@@ -63,6 +67,9 @@ Environment:
   GROUPCHAT_SENDER_RPS_STEP=${GROUPCHAT_SENDER_RPS_STEP}
   GROUPCHAT_SENDER_RPS_STEP_INTERVAL_S=${GROUPCHAT_SENDER_RPS_STEP_INTERVAL_S}
   GROUPCHAT_SENDER_RPS_SCHEDULE=${GROUPCHAT_SENDER_RPS_SCHEDULE:-<auto>}
+  GROUPCHAT_SEND_SCHEDULE=${GROUPCHAT_SEND_SCHEDULE:-<all-groups>}
+  GROUPCHAT_SEND_STEP_GROUPS=${GROUPCHAT_SEND_STEP_GROUPS}
+  GROUPCHAT_SEND_STEP_INTERVAL_S=${GROUPCHAT_SEND_STEP_INTERVAL_S}
   GROUPCHAT_MESSAGE_BYTES=${GROUPCHAT_MESSAGE_BYTES}
   GROUPCHAT_MESSAGE_PATTERN=${GROUPCHAT_MESSAGE_PATTERN}
   GROUPCHAT_ENABLE_LZ4=${GROUPCHAT_ENABLE_LZ4}
@@ -125,6 +132,14 @@ if ! awk -v v="$GROUPCHAT_SENDER_RPS_STEP_INTERVAL_S" 'BEGIN { exit !(v > 0) }';
   echo "[groupchat-online-all-run] groupchat_sender_rps_step_interval_s must be > 0, current=${GROUPCHAT_SENDER_RPS_STEP_INTERVAL_S}" >&2
   exit 1
 fi
+if ! [[ "$GROUPCHAT_SEND_STEP_GROUPS" =~ ^[0-9]+$ ]]; then
+  echo "[groupchat-online-all-run] groupchat_send_step_groups must be an integer >= 0, current=${GROUPCHAT_SEND_STEP_GROUPS}" >&2
+  exit 1
+fi
+if ! awk -v v="$GROUPCHAT_SEND_STEP_INTERVAL_S" 'BEGIN { exit !(v > 0) }'; then
+  echo "[groupchat-online-all-run] groupchat_send_step_interval_s must be > 0, current=${GROUPCHAT_SEND_STEP_INTERVAL_S}" >&2
+  exit 1
+fi
 if ! [[ "${GROUPCHAT_MESSAGE_BYTES}" =~ ^[0-9]+$ ]]; then
   echo "[groupchat-online-all-run] groupchat_message_bytes must be an integer >= 0" >&2
   exit 1
@@ -139,8 +154,11 @@ if [[ -n "${LONGCONN_PORT}" ]] && ! [[ "${LONGCONN_PORT}" =~ ^[0-9]+$ ]]; then
 fi
 
 GROUPCHAT_USERS=$((GROUPCHAT_GROUP_COUNT * GROUPCHAT_MEMBERS_PER_GROUP))
-ACTIVE_SENDERS=$((GROUPCHAT_GROUP_COUNT * GROUPCHAT_SENDER_PER_GROUP))
 GROUPCHAT_MSG_RPS="${GROUPCHAT_SENDER_RPS_MAX}"
+USER_EXTRA_ARGS=()
+if [[ "$#" -gt 6 ]]; then
+  USER_EXTRA_ARGS=("${@:7}")
+fi
 
 build_sender_rps_schedule() {
   local start_rps="$1"
@@ -175,13 +193,49 @@ if [[ -z "$GROUPCHAT_SENDER_RPS_SCHEDULE" ]]; then
   GROUPCHAT_SENDER_RPS_SCHEDULE="$(build_sender_rps_schedule "$GROUPCHAT_SENDER_RPS_START" "$GROUPCHAT_SENDER_RPS_STEP" "$GROUPCHAT_SENDER_RPS_MAX" "$GROUPCHAT_SENDER_RPS_STEP_INTERVAL_S")"
 fi
 
+ACTIVE_GROUPS_MAX="$(python3 - "$GROUPCHAT_GROUP_COUNT" "$GROUPCHAT_SEND_SCHEDULE" "$GROUPCHAT_SEND_STEP_GROUPS" <<'PY'
+import sys
+
+group_count = int(sys.argv[1])
+schedule = sys.argv[2].strip()
+step_groups = int(sys.argv[3])
+
+if schedule:
+    max_active = 0
+    for item in schedule.split(","):
+        part = item.strip()
+        if not part:
+            continue
+        _offset, sep, count_raw = part.partition(":")
+        if not sep:
+            raise SystemExit(f"GROUPCHAT_SEND_SCHEDULE format error: {part}, expected seconds:groups")
+        count = int(count_raw.strip())
+        if count < 0 or count > group_count:
+            raise SystemExit(f"GROUPCHAT_SEND_SCHEDULE groups must be 0..{group_count}, current={part}")
+        max_active = max(max_active, count)
+elif step_groups > 0:
+    max_active = group_count
+else:
+    max_active = group_count
+
+print(max_active)
+PY
+)"
+ACTIVE_SENDERS=$((ACTIVE_GROUPS_MAX * GROUPCHAT_SENDER_PER_GROUP))
+
 EXTRA_ARGS=(
   "--group-send-start-online-users" "${GROUPCHAT_USERS}"
-  "--group-send-step-groups" "0"
   "--group-sender-rps-schedule" "${GROUPCHAT_SENDER_RPS_SCHEDULE}"
   "--group-message-bytes" "${GROUPCHAT_MESSAGE_BYTES}"
   "--group-message-pattern" "${GROUPCHAT_MESSAGE_PATTERN}"
 )
+
+if [[ -n "${GROUPCHAT_SEND_SCHEDULE}" ]]; then
+  EXTRA_ARGS+=("--group-send-schedule" "${GROUPCHAT_SEND_SCHEDULE}")
+else
+  EXTRA_ARGS+=("--group-send-step-groups" "${GROUPCHAT_SEND_STEP_GROUPS}")
+  EXTRA_ARGS+=("--group-send-step-interval-s" "${GROUPCHAT_SEND_STEP_INTERVAL_S}")
+fi
 
 if [[ -n "${GROUPCHAT_MESSAGE}" ]]; then
   EXTRA_ARGS+=("--group-message" "${GROUPCHAT_MESSAGE}")
@@ -216,6 +270,9 @@ fi
 if is_enabled "$GROUPCHAT_DISABLE_LZ4"; then
   EXTRA_ARGS+=("--disable-lz4-compression")
 fi
+if [[ "${#USER_EXTRA_ARGS[@]}" -gt 0 ]]; then
+  EXTRA_ARGS+=("${USER_EXTRA_ARGS[@]}")
+fi
 
 TOTAL_RPS_SCHEDULE="$(python3 - "$GROUPCHAT_SENDER_RPS_SCHEDULE" "$ACTIVE_SENDERS" <<'PY'
 import sys
@@ -233,7 +290,7 @@ PY
 )"
 
 echo "[groupchat-online-all-run] scenario=群组 ${GROUPCHAT_GROUP_COUNT} + VU ${GROUPCHAT_USERS} + ${GROUPCHAT_MESSAGE_BYTES} Bytes + sender_rps ${GROUPCHAT_SENDER_RPS_SCHEDULE//,/-} total_rps ${TOTAL_RPS_SCHEDULE//,/-} + ${GROUPCHAT_RUN_TIME}"
-echo "[groupchat-online-all-run] all-online-before-send=true members_per_group=${GROUPCHAT_MEMBERS_PER_GROUP} sender_per_group=${GROUPCHAT_SENDER_PER_GROUP} active_senders=${ACTIVE_SENDERS} per_sender_rps_at_max=${GROUPCHAT_MSG_RPS}"
+echo "[groupchat-online-all-run] all-online-before-send=true members_per_group=${GROUPCHAT_MEMBERS_PER_GROUP} active_groups_max=${ACTIVE_GROUPS_MAX} sender_per_group=${GROUPCHAT_SENDER_PER_GROUP} active_senders_max=${ACTIVE_SENDERS} per_sender_rps_at_max=${GROUPCHAT_MSG_RPS}"
 echo "[groupchat-online-all-run] longconn mode=${LONGCONN_MODE:-<config>} host=${LONGCONN_HOST:-<config>} port=${LONGCONN_PORT:-<config>} path=${LONGCONN_PATH:-<config>} use_ssl=${LONGCONN_USE_SSL:-<config>} no_ssl=${LONGCONN_NO_SSL:-false}"
 
 exec env \
