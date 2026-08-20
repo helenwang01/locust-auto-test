@@ -112,7 +112,6 @@ class MsyncClient:
                 str(getattr(queue_jid, "app_key", "")),
                 str(getattr(queue_jid, "domain", "")),
                 str(getattr(queue_jid, "name", "")),
-                str(getattr(queue_jid, "client_resource", "")),
             ]
         )
 
