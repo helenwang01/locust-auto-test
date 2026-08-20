@@ -21,9 +21,9 @@ data_seed:
   metadata_app: wang01  # metadata 接口请求头：应用
   metadata_role: admin-user  # metadata 接口请求头：角色
   room_id: room_1  # 聊天室 ID 种子（生成 room_1..room_N 等）
-  group_id: big_group_1  # 群组 ID 种子（生成 group_1..group_N 等）
-  group_count: 1  # 批量创建群组数量
-  group_members_per_group: 3000  # 每个群组成员数，成员用户名使用 user_prefix + 编号
+  group_id: 100_group_1  # 群组 ID 种子（生成 group_1..group_N 等）
+  group_count: 10  # 批量创建群组数量
+  group_members_per_group: 100  # 每个群组成员数，成员用户名使用 user_prefix + 编号
 
 rest:
   qa:

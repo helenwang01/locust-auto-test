@@ -60,7 +60,7 @@ class TestCreateGroup:
         created_group_ids: List[str] = []
 
         for group_idx in range(1, group_count + 1):
-            group_custom_id = f"3000_group_{group_idx}"
+            group_custom_id = f"200_group_{group_idx}"
             start_idx = ((group_idx - 1) * members_per_group) + 1
             owner = f"{data_seed_config.user_prefix}{start_idx}"
             member_start_idx = start_idx + 1
@@ -80,7 +80,7 @@ class TestCreateGroup:
                 "mute": False,
                 "scale": "large",
                 "allowinvites": True,
-                "max_users": 13000,
+                "max_users": 200,
                 "public": True,
                 "invite_need_confirm": False,
                 "mute_duration": 0,
