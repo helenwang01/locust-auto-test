@@ -82,6 +82,8 @@ class MsyncClient:
         self._pending: Dict[int, float] = {}
         self._syncing_notice_queues: set[str] = set()
         self._syncing_notice_queues_lock = threading.Lock()
+        self._notice_sync_cache: Dict[str, int] = {}
+        self._notice_sync_cache_lock = threading.Lock()
 
         # last login diagnostics
         self.last_login_error_code: Optional[int] = None
@@ -126,6 +128,26 @@ class MsyncClient:
         key = self._queue_key(queue_jid)
         with self._syncing_notice_queues_lock:
             self._syncing_notice_queues.discard(key)
+
+    def _should_sync_for_notice(self, queue_jid: jid_pb2.JID, key: int = 0) -> bool:
+        if not queue_jid:
+            return False
+        if key != 0:
+            return True
+
+        queue_key = self._queue_key(queue_jid)
+        now_s = int(time.time())
+        with self._notice_sync_cache_lock:
+            last_sync_s = self._notice_sync_cache.get(queue_key, 0)
+            if now_s - last_sync_s < 5:
+                self.logger.debug(
+                    "Ignore NOTICE sync for queue=%s: throttled last_sync_delta_s=%s",
+                    queue_key,
+                    now_s - last_sync_s,
+                )
+                return False
+            self._notice_sync_cache[queue_key] = now_s
+        return True
 
     # --------------- transport ---------------
     def connect(self, ip: Optional[str] = None, port: Optional[int] = None,
@@ -175,6 +197,8 @@ class MsyncClient:
 
     def disconnect(self):
         self.stop_receiving()
+        with self._notice_sync_cache_lock:
+            self._notice_sync_cache.clear()
         if self.socket:
             try:
                 self.socket.close()
@@ -320,6 +344,9 @@ class MsyncClient:
         return decoded
 
     def _send_sync_ul(self, queue_jid: jid_pb2.JID, key: int = 0):
+        if not self._should_sync_for_notice(queue_jid, key):
+            return False
+
         sync_ul = msync_pb2.CommSyncUL()
         if key != 0:
             sync_ul.key = key
@@ -331,6 +358,46 @@ class MsyncClient:
         ms.guid.CopyFrom(self._current_jid())
         ms.payload = sync_ul.SerializeToString()
         self._send_packet(ms)
+        return True
+
+    def _build_ping_msg(self) -> msync_pb2.MSync:
+        unread_ul = msync_pb2.CommUnreadUL()
+
+        ms = msync_pb2.MSync()
+        ms.version = msync_pb2.MSync.MSYNC_V1
+        ms.command = msync_pb2.MSync.UNREAD
+        ms.guid.CopyFrom(self._current_jid())
+        ms.payload = unread_ul.SerializeToString()
+        return ms
+
+    def send_ping(self) -> bool:
+        if not self.is_connected:
+            return False
+        self._send_packet(self._build_ping_msg())
+        return True
+
+    def _handle_unread_dl(self, payload: bytes) -> None:
+        unread = msync_pb2.CommUnreadDL()
+        unread.ParseFromString(payload)
+
+        try:
+            if unread.HasField("status") and unread.status.error_code != msync_pb2.Status.OK:
+                self.logger.warning("UNREAD returned non-OK status=%s", unread.status.error_code)
+                return
+        except Exception:
+            pass
+
+        for meta_queue in unread.unread:
+            try:
+                if meta_queue.n > 0 and meta_queue.HasField("queue"):
+                    self.logger.debug(
+                        "Triggering sync from UNREAD queue=%s unread=%s",
+                        getattr(meta_queue.queue, "name", ""),
+                        meta_queue.n,
+                    )
+                    self._send_sync_ul(meta_queue.queue, 0)
+            except Exception:
+                continue
 
     # --------------- auth ---------------
     def _build_login_msg(self, username: str, password: str) -> msync_pb2.MSync:
@@ -440,12 +507,15 @@ class MsyncClient:
             ok = code == 0
             self.is_logged_in = ok
             if ok:
+                with self._notice_sync_cache_lock:
+                    self._notice_sync_cache.clear()
                 self.last_login_ntp_key = (
                     provision.ntp_key.decode("utf-8", errors="ignore")
                     if provision.HasField("ntp_key")
                     else None
                 )
                 self._apply_lz4_negotiation(provision)
+                self.send_ping()
                 self.logger.debug(
                     "LOGIN OK user=%s enable_lz4=%s ntp_key=%s",
                     username,
@@ -813,21 +883,25 @@ class MsyncClient:
                     )
                 except Exception:
                     pass
+                if msg.command == msync_pb2.MSync.UNREAD:
+                    try:
+                        self._handle_unread_dl(msg.payload)
+                    except Exception:
+                        pass
+                    continue
                 if msg.command == msync_pb2.MSync.NOTICE:
                     try:
                         notice = msync_pb2.CommNotice()
                         notice.ParseFromString(msg.payload)
                         if not self._mark_notice_queue_syncing(notice.queue):
                             continue
-                        ul = msync_pb2.CommSyncUL()
-                        ul.queue.CopyFrom(notice.queue)
-                        ms = msync_pb2.MSync()
-                        ms.version = msync_pb2.MSync.MSYNC_V1
-                        ms.command = msync_pb2.MSync.SYNC
-                        ms.guid.CopyFrom(self._current_jid())
-                        ms.payload = ul.SerializeToString()
-                        self._send_packet(ms)
+                        if not self._send_sync_ul(notice.queue, 0):
+                            self._clear_notice_queue_syncing(notice.queue)
                     except Exception:
+                        try:
+                            self._clear_notice_queue_syncing(notice.queue)
+                        except Exception:
+                            pass
                         pass
         self._rx_thread = threading.Thread(target=_loop, name="msync-recv", daemon=True)
         self._rx_thread.start()
