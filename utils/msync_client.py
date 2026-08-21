@@ -82,8 +82,6 @@ class MsyncClient:
         self._pending: Dict[int, float] = {}
         self._syncing_notice_queues: set[str] = set()
         self._syncing_notice_queues_lock = threading.Lock()
-        self._notice_sync_cache: Dict[str, int] = {}
-        self._notice_sync_cache_lock = threading.Lock()
 
         # last login diagnostics
         self.last_login_error_code: Optional[int] = None
@@ -127,31 +125,6 @@ class MsyncClient:
         key = self._queue_key(queue_jid)
         with self._syncing_notice_queues_lock:
             self._syncing_notice_queues.discard(key)
-
-    def _clear_notice_sync_cache(self, queue_jid: jid_pb2.JID) -> None:
-        key = self._queue_key(queue_jid)
-        with self._notice_sync_cache_lock:
-            self._notice_sync_cache.pop(key, None)
-
-    def _should_sync_for_notice(self, queue_jid: jid_pb2.JID, key: int = 0) -> bool:
-        if not queue_jid:
-            return False
-        if key != 0:
-            return True
-
-        queue_key = self._queue_key(queue_jid)
-        now_s = int(time.time())
-        with self._notice_sync_cache_lock:
-            last_sync_s = self._notice_sync_cache.get(queue_key, 0)
-            if now_s - last_sync_s < 20:
-                self.logger.debug(
-                    "Ignore NOTICE sync for queue=%s: throttled last_sync_delta_s=%s",
-                    queue_key,
-                    now_s - last_sync_s,
-                )
-                return False
-            self._notice_sync_cache[queue_key] = now_s
-        return True
 
     # --------------- transport ---------------
     def connect(self, ip: Optional[str] = None, port: Optional[int] = None,
@@ -201,8 +174,8 @@ class MsyncClient:
 
     def disconnect(self):
         self.stop_receiving()
-        with self._notice_sync_cache_lock:
-            self._notice_sync_cache.clear()
+        with self._syncing_notice_queues_lock:
+            self._syncing_notice_queues.clear()
         if self.socket:
             try:
                 self.socket.close()
@@ -348,9 +321,6 @@ class MsyncClient:
         return decoded
 
     def _send_sync_ul(self, queue_jid: jid_pb2.JID, key: int = 0):
-        if not self._should_sync_for_notice(queue_jid, key):
-            return False
-
         sync_ul = msync_pb2.CommSyncUL()
         if key != 0:
             sync_ul.key = key
@@ -362,7 +332,6 @@ class MsyncClient:
         ms.guid.CopyFrom(self._current_jid())
         ms.payload = sync_ul.SerializeToString()
         self._send_packet(ms)
-        return True
 
     def _build_ping_msg(self) -> msync_pb2.MSync:
         unread_ul = msync_pb2.CommUnreadUL()
@@ -511,8 +480,8 @@ class MsyncClient:
             ok = code == 0
             self.is_logged_in = ok
             if ok:
-                with self._notice_sync_cache_lock:
-                    self._notice_sync_cache.clear()
+                with self._syncing_notice_queues_lock:
+                    self._syncing_notice_queues.clear()
                 self.last_login_ntp_key = (
                     provision.ntp_key.decode("utf-8", errors="ignore")
                     if provision.HasField("ntp_key")
@@ -899,8 +868,7 @@ class MsyncClient:
                         notice.ParseFromString(msg.payload)
                         if not self._mark_notice_queue_syncing(notice.queue):
                             continue
-                        if not self._send_sync_ul(notice.queue, 0):
-                            self._clear_notice_queue_syncing(notice.queue)
+                        self._send_sync_ul(notice.queue, 0)
                     except Exception:
                         try:
                             self._clear_notice_queue_syncing(notice.queue)
@@ -995,10 +963,8 @@ class MsyncClient:
             return
 
         try:
-            if dl.HasField("queue"):
+            if dl.HasField("queue") and getattr(dl, "is_last", False):
                 self._clear_notice_queue_syncing(dl.queue)
-                if getattr(dl, "is_last", False):
-                    self._clear_notice_sync_cache(dl.queue)
         except Exception:
             pass
 
