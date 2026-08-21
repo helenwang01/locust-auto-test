@@ -128,6 +128,11 @@ class MsyncClient:
         with self._syncing_notice_queues_lock:
             self._syncing_notice_queues.discard(key)
 
+    def _clear_notice_sync_cache(self, queue_jid: jid_pb2.JID) -> None:
+        key = self._queue_key(queue_jid)
+        with self._notice_sync_cache_lock:
+            self._notice_sync_cache.pop(key, None)
+
     def _should_sync_for_notice(self, queue_jid: jid_pb2.JID, key: int = 0) -> bool:
         if not queue_jid:
             return False
@@ -138,7 +143,7 @@ class MsyncClient:
         now_s = int(time.time())
         with self._notice_sync_cache_lock:
             last_sync_s = self._notice_sync_cache.get(queue_key, 0)
-            if now_s - last_sync_s < 5:
+            if now_s - last_sync_s < 20:
                 self.logger.debug(
                     "Ignore NOTICE sync for queue=%s: throttled last_sync_delta_s=%s",
                     queue_key,
@@ -992,6 +997,8 @@ class MsyncClient:
         try:
             if dl.HasField("queue"):
                 self._clear_notice_queue_syncing(dl.queue)
+                if getattr(dl, "is_last", False):
+                    self._clear_notice_sync_cache(dl.queue)
         except Exception:
             pass
 
