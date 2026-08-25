@@ -361,6 +361,29 @@ class ChatroomRestOnlineUser(User):
                     "room_id": self.room_id,
                 },
             )
+        client.on_message_sent = lambda meta_id, target, kind: self._enqueue_metric(
+            "sync_message_sent",
+            context={"meta_id": meta_id, "target": target, "kind": kind, "user": self.username, "room_id": self.room_id},
+        )
+        client.on_sync_ql_sent = lambda queue_key, key: self._enqueue_metric(
+            "sync_ql_sent",
+            context={"queue": queue_key, "key": key, "user": self.username, "room_id": self.room_id},
+        )
+        client.on_sync_ql_received = lambda queue_key, meta_count, next_key, is_last: self._enqueue_metric(
+            "sync_ql_received",
+            context={
+                "queue": queue_key,
+                "meta_count": meta_count,
+                "next_key": next_key,
+                "is_last": is_last,
+                "user": self.username,
+                "room_id": self.room_id,
+            },
+        )
+        client.on_sync_ql_meta = lambda queue_key, meta_id, ns: self._enqueue_metric(
+            "sync_ql_received_meta",
+            context={"queue": queue_key, "meta_id": meta_id, "ns": ns, "user": self.username, "room_id": self.room_id},
+        )
 
         try:
             conn = _connect_kwargs(self.cfg)

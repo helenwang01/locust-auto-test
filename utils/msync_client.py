@@ -75,6 +75,14 @@ class MsyncClient:
         self.on_delivery: Optional[Callable[[int, str, str, float], None]] = None
         # on_message_received(from_user: str, to_user: str, text: str, meta_id: int)
         self.on_message_received: Optional[Callable[[str, str, str, int], None]] = None
+        # on_message_sent(meta_id: int, target: str, kind: str)
+        self.on_message_sent: Optional[Callable[[int, str, str], None]] = None
+        # on_sync_ql_sent(queue: str, key: int)
+        self.on_sync_ql_sent: Optional[Callable[[str, int], None]] = None
+        # on_sync_ql_received(queue: str, meta_count: int, next_key: int, is_last: bool)
+        self.on_sync_ql_received: Optional[Callable[[str, int, int, bool], None]] = None
+        # on_sync_ql_meta(queue: str, meta_id: int, ns: int)
+        self.on_sync_ql_meta: Optional[Callable[[str, int, int], None]] = None
         # on_disconnect(reason: str)
         self.on_disconnect: Optional[Callable[[str], None]] = None
 
@@ -332,6 +340,18 @@ class MsyncClient:
         ms.guid.CopyFrom(self._current_jid())
         ms.payload = sync_ul.SerializeToString()
         self._send_packet(ms)
+        if self.on_sync_ql_sent:
+            try:
+                self.on_sync_ql_sent(self._queue_key(queue_jid), int(key))
+            except Exception:
+                pass
+
+    def _emit_message_sent(self, meta_id: int, target: str, kind: str) -> None:
+        if self.on_message_sent:
+            try:
+                self.on_message_sent(int(meta_id), str(target or ""), str(kind or ""))
+            except Exception:
+                pass
 
     def _build_ping_msg(self) -> msync_pb2.MSync:
         unread_ul = msync_pb2.CommUnreadUL()
@@ -555,6 +575,7 @@ class MsyncClient:
         # record send timestamp for ack/delivery latency
         self._pending[msg_id] = time.time() * 1000.0
         self._send_packet(ms)
+        self._emit_message_sent(msg_id, to_username, "chat")
         return msg_id
 
     def _chatroom_jid(self, room_id: str) -> jid_pb2.JID:
@@ -712,6 +733,7 @@ class MsyncClient:
 
         self._pending[msg_id] = time.time() * 1000.0
         self._send_packet(ms)
+        self._emit_message_sent(msg_id, room_id, "chatroom")
         return msg_id
 
     def send_group_message(self, group_id: str, content_text: str) -> int:
@@ -751,6 +773,7 @@ class MsyncClient:
 
         self._pending[msg_id] = time.time() * 1000.0
         self._send_packet(ms)
+        self._emit_message_sent(msg_id, group_id, "groupchat")
         return msg_id
 
     def send_chatroom_custom_message(
@@ -803,6 +826,7 @@ class MsyncClient:
 
         self._pending[msg_id] = time.time() * 1000.0
         self._send_packet(ms)
+        self._emit_message_sent(msg_id, room_id, "chatroom_custom")
         return msg_id
 
     # --------------- receive loop ---------------
@@ -968,6 +992,36 @@ class MsyncClient:
         except Exception:
             pass
 
+        metas = []
+        try:
+            if hasattr(dl, "metas"):
+                metas = list(dl.metas)
+            elif hasattr(dl, "meta") and dl.HasField("meta"):
+                metas = [dl.meta]
+        except Exception:
+            metas = []
+
+        queue_key = ""
+        try:
+            if dl.HasField("queue"):
+                queue_key = self._queue_key(dl.queue)
+        except Exception:
+            queue_key = ""
+
+        try:
+            if self.on_sync_ql_received:
+                next_key = int(dl.next_key) if dl.HasField("next_key") else 0
+                self.on_sync_ql_received(queue_key, len(metas), next_key, bool(getattr(dl, "is_last", False)))
+        except Exception:
+            pass
+
+        if self.on_sync_ql_meta:
+            for m in metas:
+                try:
+                    self.on_sync_ql_meta(queue_key, int(getattr(m, "id", 0) or 0), int(getattr(m, "ns", 0) or 0))
+                except Exception:
+                    continue
+
         try:
             if auto_sync_next_key and dl.HasField("next_key") and dl.next_key != 0 and dl.HasField("queue"):
                 self._send_sync_ul(dl.queue, int(dl.next_key))
@@ -989,16 +1043,6 @@ class MsyncClient:
 
         if not emit_receive_metrics:
             return
-
-        # Delivered messages metas
-        metas = []
-        try:
-            if hasattr(dl, "metas"):
-                metas = list(dl.metas)
-            elif hasattr(dl, "meta") and dl.HasField("meta"):
-                metas = [dl.meta]
-        except Exception:
-            metas = []
 
         for m in metas:
             try:
