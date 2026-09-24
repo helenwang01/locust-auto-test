@@ -10,6 +10,7 @@ REMOTE_TAR="${REMOTE_TAR:-/tmp/app.clean.tar}"
 LOCAL_TAR="${LOCAL_TAR:-/private/tmp/pressure-pod-code-backup.clean.tar}"
 SYNC_JOBS="${SYNC_JOBS:-4}"
 VERIFY_FILES=(${VERIFY_FILES:-loadtests/longconn/locustfile_groupchat_online.py loadtests/common/config_center.py config/config.yaml})
+KUBE_CONTEXT="${KUBE_CONTEXT:-}"
 
 usage() {
   cat <<EOF
@@ -30,6 +31,7 @@ Environment:
   LOCAL_TAR=${LOCAL_TAR}
   SYNC_JOBS=${SYNC_JOBS}
   VERIFY_FILES=${VERIFY_FILES[*]}
+  KUBE_CONTEXT=${KUBE_CONTEXT:-<current-context>}
 EOF
 }
 
@@ -48,6 +50,10 @@ if ! [[ "$SYNC_JOBS" =~ ^[0-9]+$ ]] || [[ "$SYNC_JOBS" -lt 1 ]]; then
 fi
 
 PODS=("$MASTER_POD" "${WORKER_PODS[@]}")
+KUBECTL_ARGS=()
+if [[ -n "$KUBE_CONTEXT" ]]; then
+  KUBECTL_ARGS+=(--context "$KUBE_CONTEXT")
+fi
 
 run_parallel() {
   local status=0
@@ -77,25 +83,26 @@ run_parallel() {
 copy_to_pod() {
   local pod="$1"
   echo "[fast-sync] copy tar to ${pod}"
-  kubectl cp "$LOCAL_TAR" "${NS}/${pod}:${REMOTE_TAR}"
+  kubectl "${KUBECTL_ARGS[@]}" cp "$LOCAL_TAR" "${NS}/${pod}:${REMOTE_TAR}"
 }
 
 extract_on_pod() {
   local pod="$1"
   echo "[fast-sync] extract on ${pod}"
-  kubectl exec -n "$NS" "$pod" -- sh -lc \
+  kubectl "${KUBECTL_ARGS[@]}" exec -n "$NS" "$pod" -- sh -lc \
     "mkdir -p '$TARGET_DIR' && find '$TARGET_DIR' -mindepth 1 -maxdepth 1 -exec rm -rf {} + && tar -C '$TARGET_DIR' -xf '$REMOTE_TAR' && rm -f '$REMOTE_TAR'"
 }
 
 verify_pod() {
   local pod="$1"
   echo "[fast-sync] verify ${pod}"
-  kubectl exec -n "$NS" "$pod" -- sh -lc \
+  kubectl "${KUBECTL_ARGS[@]}" exec -n "$NS" "$pod" -- sh -lc \
     "cd '$TARGET_DIR' && sha256sum ${VERIFY_FILES[*]}"
 }
 
 echo "[fast-sync] source=${SRC}"
 echo "[fast-sync] target=${NS}:${TARGET_DIR}"
+echo "[fast-sync] context=${KUBE_CONTEXT:-<current-context>}"
 echo "[fast-sync] pods=${PODS[*]}"
 echo "[fast-sync] create clean tar: ${LOCAL_TAR}"
 

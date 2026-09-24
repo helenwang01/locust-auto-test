@@ -15,6 +15,7 @@ CSV_FULL_HISTORY="${CSV_FULL_HISTORY:-true}"
 LOCUST_SINGLECHAT_SCENE="${LOCUST_SINGLECHAT_SCENE:-singlechat-online-small}"
 USER_START_INDEX="${USER_START_INDEX:-1}"
 SINGLECHAT_SEND_SCHEDULE="${SINGLECHAT_SEND_SCHEDULE:-}"
+SINGLECHAT_SEND_START_DELAY_S="${SINGLECHAT_SEND_START_DELAY_S:-0}"
 SINGLECHAT_SEND_STEP_USERS="${SINGLECHAT_SEND_STEP_USERS:-100}"
 SINGLECHAT_SEND_STEP_INTERVAL_S="${SINGLECHAT_SEND_STEP_INTERVAL_S:-300}"
 SINGLECHAT_MESSAGE_INTERVAL_S="${SINGLECHAT_MESSAGE_INTERVAL_S:-}"
@@ -43,6 +44,7 @@ Examples:
   WORKER_PROCESSES_PER_POD=1 WORKER_PODS='locust-worker' $0 300 50 10m 1
   SINGLECHAT_SEND_STEP_USERS=100 SINGLECHAT_SEND_STEP_INTERVAL_S=300 $0 2000 50 120m
   SINGLECHAT_SEND_SCHEDULE='0:100,300:200,600:300' $0 2000 50 30m
+  SINGLECHAT_SEND_START_DELAY_S=600 $0 3000 50 30m
 
 Environment:
   NS=${NS}
@@ -60,6 +62,7 @@ Environment:
   LOCUST_SINGLECHAT_SCENE=${LOCUST_SINGLECHAT_SCENE}
   USER_START_INDEX=${USER_START_INDEX}
   SINGLECHAT_SEND_SCHEDULE=${SINGLECHAT_SEND_SCHEDULE:-<auto: step users every interval after all users online>}
+  SINGLECHAT_SEND_START_DELAY_S=${SINGLECHAT_SEND_START_DELAY_S}
   SINGLECHAT_SEND_STEP_USERS=${SINGLECHAT_SEND_STEP_USERS}
   SINGLECHAT_SEND_STEP_INTERVAL_S=${SINGLECHAT_SEND_STEP_INTERVAL_S}
   SINGLECHAT_MESSAGE_INTERVAL_S=${SINGLECHAT_MESSAGE_INTERVAL_S:-<config>}
@@ -176,6 +179,18 @@ then
   echo "[singlechat-run] singlechat_send_step_interval_s must be a number > 0" >&2
   exit 1
 fi
+if ! python3 - "$SINGLECHAT_SEND_START_DELAY_S" <<'PY'
+import sys
+try:
+    value = float(sys.argv[1])
+except Exception:
+    raise SystemExit(1)
+raise SystemExit(0 if value >= 0 else 1)
+PY
+then
+  echo "[singlechat-run] singlechat_send_start_delay_s must be a number >= 0" >&2
+  exit 1
+fi
 if [[ -n "${SINGLECHAT_MESSAGE_INTERVAL_S}" ]]; then
   if ! python3 - "$SINGLECHAT_MESSAGE_INTERVAL_S" <<'PY'
 import sys
@@ -252,11 +267,47 @@ if is_enabled "$CSV_FULL_HISTORY"; then
   CSV_ARGS+=("--csv-full-history")
 fi
 CSV_DIR="$(dirname "$CSV_PREFIX")"
+LOCUST_RUN_TIME="$(python3 - "$RUN_TIME" "$SINGLECHAT_SEND_START_DELAY_S" <<'PY'
+import sys
+
+def parse_duration(raw: str) -> float:
+    text = str(raw or "").strip().lower()
+    if not text:
+        raise ValueError("empty")
+    if text.endswith("ms"):
+        return float(text[:-2]) / 1000.0
+    if text.endswith("s"):
+        return float(text[:-1])
+    if text.endswith("m"):
+        return float(text[:-1]) * 60.0
+    if text.endswith("h"):
+        return float(text[:-1]) * 3600.0
+    return float(text)
+
+try:
+    total_s = parse_duration(sys.argv[1]) + float(sys.argv[2])
+except Exception as exc:
+    raise SystemExit(f"invalid run_time or singlechat_send_start_delay_s: {exc}")
+if total_s <= 0:
+    raise SystemExit("total run time must be > 0")
+if abs(total_s - round(total_s)) < 1e-9:
+    total_i = int(round(total_s))
+    if total_i % 3600 == 0:
+        print(f"{total_i // 3600}h")
+    elif total_i % 60 == 0:
+        print(f"{total_i // 60}m")
+    else:
+        print(f"{total_i}s")
+else:
+    print(f"{total_s}s")
+PY
+)"
 
 SCENE_ARGS=(
   "--worker-count" "${EXPECT_WORKERS}"
   "--singlechat-user-count" "${USERS}"
   "--user-start-index" "${USER_START_INDEX}"
+  "--singlechat-send-start-delay-s" "${SINGLECHAT_SEND_START_DELAY_S}"
   "--singlechat-send-step-users" "${SINGLECHAT_SEND_STEP_USERS}"
   "--singlechat-send-step-interval-s" "${SINGLECHAT_SEND_STEP_INTERVAL_S}"
   "--singlechat-message-bytes" "${SINGLECHAT_MESSAGE_BYTES}"
@@ -304,7 +355,7 @@ fi
 echo "[singlechat-run] context=${KUBE_CONTEXT} namespace=${NS}"
 echo "[singlechat-run] master=${MASTER_POD}"
 echo "[singlechat-run] workers=${WORKER_POD_LIST[*]}"
-echo "[singlechat-run] users=${USERS} spawn_rate=${SPAWN_RATE} run_time=${RUN_TIME} user_start_index=${USER_START_INDEX} send_schedule=${SINGLECHAT_SEND_SCHEDULE:-<auto>} send_step_users=${SINGLECHAT_SEND_STEP_USERS} send_step_interval_s=${SINGLECHAT_SEND_STEP_INTERVAL_S} message_interval_s=${SINGLECHAT_MESSAGE_INTERVAL_S:-<config>} message_multiplier=${SINGLECHAT_MESSAGE_MULTIPLIER} message_bytes=${SINGLECHAT_MESSAGE_BYTES} message_pattern=${SINGLECHAT_MESSAGE_PATTERN} expect_workers=${EXPECT_WORKERS} worker_processes_per_pod=${WORKER_PROCESSES_PER_POD} worker_pods=${#WORKER_POD_LIST[@]}"
+echo "[singlechat-run] users=${USERS} spawn_rate=${SPAWN_RATE} run_time=${RUN_TIME} locust_run_time=${LOCUST_RUN_TIME} send_start_delay_s=${SINGLECHAT_SEND_START_DELAY_S} user_start_index=${USER_START_INDEX} send_schedule=${SINGLECHAT_SEND_SCHEDULE:-<auto>} send_step_users=${SINGLECHAT_SEND_STEP_USERS} send_step_interval_s=${SINGLECHAT_SEND_STEP_INTERVAL_S} message_interval_s=${SINGLECHAT_MESSAGE_INTERVAL_S:-<config>} message_multiplier=${SINGLECHAT_MESSAGE_MULTIPLIER} message_bytes=${SINGLECHAT_MESSAGE_BYTES} message_pattern=${SINGLECHAT_MESSAGE_PATTERN} expect_workers=${EXPECT_WORKERS} worker_processes_per_pod=${WORKER_PROCESSES_PER_POD} worker_pods=${#WORKER_POD_LIST[@]}"
 if [[ "${LOCUST_USERS}" != "${USERS}" ]]; then
   echo "[singlechat-run] locust_users=${LOCUST_USERS} effective_users=${USERS} surplus_users=$((LOCUST_USERS - USERS))"
 fi
@@ -343,7 +394,7 @@ run_exec "$MASTER_POD" "
     ${SCENE_ARGS[*]} \
     -u ${LOCUST_USERS} \
     -r ${SPAWN_RATE} \
-    -t ${RUN_TIME} \
+    -t ${LOCUST_RUN_TIME} \
     ${CSV_ARGS[*]} \
     ${EXTRA_ARGS[*]:-} \
     > /tmp/singlechat-master.log 2>&1 < /dev/null &

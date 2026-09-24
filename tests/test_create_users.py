@@ -10,7 +10,7 @@ Pytest: batch-create users via REST (real HTTP).
   data_seed.user_prefix / user_password / user_timeout_s
 """
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import time
 from typing import Dict, Iterable, List, Any
@@ -22,6 +22,7 @@ import requests
 CREATE_USERS_RETRY_ATTEMPTS = 5
 CREATE_USERS_RETRY_BACKOFF_S = 1.0
 CREATE_USERS_RETRY_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+CREATE_USERS_MAX_CONSECUTIVE_FAILURES = 3
 
 
 @dataclass(frozen=True)
@@ -61,8 +62,11 @@ def _post_create_users_batch(
             req_err = e
             break
 
-        if req_err is None and (resp is None or resp.status_code not in CREATE_USERS_RETRY_STATUS_CODES):
-            break
+        if req_err is None and resp is not None:
+            if _is_duplicate_unique_property(resp) or _is_non_retryable_http_error(resp):
+                break
+            if resp.status_code not in CREATE_USERS_RETRY_STATUS_CODES:
+                break
 
         if attempt < CREATE_USERS_RETRY_ATTEMPTS:
             time.sleep(CREATE_USERS_RETRY_BACKOFF_S * attempt)
@@ -70,15 +74,61 @@ def _post_create_users_batch(
     return CreateUsersBatchResult(idx=idx, group=group, resp=resp, req_err=req_err, attempts=attempts)
 
 
-def _is_create_users_success(resp: requests.Response | None) -> tuple[bool, Any, str, str]:
+def _response_body_and_text(resp: requests.Response | None) -> tuple[Any, str]:
     body: Any = None
     text = ""
-    if resp is not None:
-        try:
-            body = resp.json()
-        except Exception:
-            body = None
-        text = resp.text or ""
+    if resp is None:
+        return body, text
+    try:
+        body = resp.json()
+    except Exception:
+        body = None
+    text = resp.text or ""
+    return body, text
+
+
+def _is_non_retryable_http_error(resp: requests.Response | None) -> bool:
+    """配额/社区版限制等确定性错误，重试不会成功。"""
+    if resp is None:
+        return False
+    body, text = _response_body_and_text(resp)
+    parts = [text]
+    if isinstance(body, dict):
+        parts.extend(
+            str(body.get(k) or "")
+            for k in ("error", "exception", "error_description", "message", "desc")
+        )
+    low = " ".join(parts).lower()
+    return (
+        "resource_limited" in low
+        or "resourcelimitedexception" in low
+        or "community edition" in low
+        or "exceeded the limit" in low
+    )
+
+
+def _is_duplicate_unique_property(resp: requests.Response | None) -> bool:
+    """用户已存在（400 duplicate_unique_property_exists）视为幂等成功，不重试。"""
+    if resp is None or resp.status_code not in (400, 409):
+        return False
+    body, text = _response_body_and_text(resp)
+    parts = [text]
+    if isinstance(body, dict):
+        parts.extend(
+            str(body.get(k) or "")
+            for k in ("error", "exception", "error_description", "message", "desc")
+        )
+    low = " ".join(parts).lower()
+    return (
+        "duplicate_unique_property_exists" in low
+        or "duplicateuniquepropertyexistsexception" in low
+        or "duplicate" in low
+        or "exist" in low
+    )
+
+
+def _is_create_users_success(resp: requests.Response | None) -> tuple[bool, Any, str, str]:
+    body, text = _response_body_and_text(resp)
 
     success = resp is not None and (200 <= resp.status_code < 300)
     msg = ""
@@ -90,10 +140,8 @@ def _is_create_users_success(resp: requests.Response | None) -> tuple[bool, Any,
         if code in (0, 200):
             success = True
 
-    if not success and resp is not None and resp.status_code in (400, 409):
-        low = text.lower()
-        if "exist" in low or "duplicate" in low:
-            success = True
+    if not success and _is_duplicate_unique_property(resp):
+        success = True
 
     return success, body, text, msg
 
@@ -129,42 +177,85 @@ def test_create_users_batches(config_center, data_seed_config, rest_client):
     workers = min(concurrency, total_batches)
     print(
         f"[create-users] range={prefix}{start}..{prefix}{end}, count={count}, "
-        f"batch={batch}, total_batches={total_batches}, concurrency={workers}"
+        f"batch={batch}, total_batches={total_batches}, concurrency={workers}, "
+        f"stop_after_consecutive_fail={CREATE_USERS_MAX_CONSECUTIVE_FAILURES}",
+        flush=True,
     )
 
     done = 0
+    consecutive_fail = 0
+    fail_details: list[str] = []
+    batch_iter = iter(batches)
+    in_flight: dict[Any, tuple[int, List[Dict[str, str]]]] = {}
+    stopped = False
+
+    def _submit_one(executor: ThreadPoolExecutor) -> None:
+        try:
+            idx, group = next(batch_iter)
+        except StopIteration:
+            return
+        fut = executor.submit(
+            _post_create_users_batch,
+            idx=idx,
+            group=list(group),
+            rest_client=rest_client,
+            users_path=users_path,
+            timeout=timeout,
+        )
+        in_flight[fut] = (idx, list(group))
+
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [
-            executor.submit(
-                _post_create_users_batch,
-                idx=idx,
-                group=list(group),
-                rest_client=rest_client,
-                users_path=users_path,
-                timeout=timeout,
-            )
-            for idx, group in batches
-        ]
+        for _ in range(workers):
+            _submit_one(executor)
 
-        for future in as_completed(futures):
-            result = future.result()
-            idx = result.idx
-            group = result.group
-            print(f"[create-users] batch {idx}/{total_batches}, size={len(group)}, attempts={result.attempts}")
+        while in_flight:
+            finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            for future in finished:
+                idx, group = in_flight.pop(future)
+                if future.cancelled():
+                    continue
+                result = future.result()
+                print(
+                    f"[create-users] batch {result.idx}/{total_batches}, size={len(group)}, "
+                    f"attempts={result.attempts}",
+                    flush=True,
+                )
+                success, _body, text, msg = _is_create_users_success(result.resp)
+                if success:
+                    consecutive_fail = 0
+                    done += len(group)
+                    if not stopped:
+                        _submit_one(executor)
+                    continue
 
-            success, _body, text, msg = _is_create_users_success(result.resp)
-            if not success:
+                consecutive_fail += 1
                 status = result.resp.status_code if result.resp is not None else "NO_RESPONSE"
                 body_text = text[:1000] if text else ""
                 req_sample = [u.get("username") for u in group[:3]]
-                req_err_text = f"{type(result.req_err).__name__}: {result.req_err}" if result.req_err is not None else "-"
-                pytest.fail(
-                    "create_users failed "
-                    f"(batch={idx}/{total_batches}, size={len(group)}, sample_users={req_sample}, "
-                    f"url={rest_client.build_url(users_path)}, status={status}, attempts={result.attempts}, "
-                    f"err={req_err_text}, detail={msg or body_text})"
+                req_err_text = (
+                    f"{type(result.req_err).__name__}: {result.req_err}"
+                    if result.req_err is not None
+                    else "-"
                 )
+                detail = (
+                    f"batch={result.idx}/{total_batches}, size={len(group)}, sample_users={req_sample}, "
+                    f"status={status}, attempts={result.attempts}, err={req_err_text}, "
+                    f"detail={msg or body_text}"
+                )
+                fail_details.append(detail)
+                print(f"[create-users] fail consecutive={consecutive_fail}/{CREATE_USERS_MAX_CONSECUTIVE_FAILURES}: {detail}", flush=True)
 
-            done += len(group)
+                if consecutive_fail >= CREATE_USERS_MAX_CONSECUTIVE_FAILURES:
+                    stopped = True
+                    for pending in list(in_flight):
+                        pending.cancel()
+                    in_flight.clear()
+                    pytest.fail(
+                        "create_users stopped after "
+                        f"{CREATE_USERS_MAX_CONSECUTIVE_FAILURES} consecutive failures; "
+                        f"done={done}/{count}; last={fail_details[-1]}"
+                    )
+                if not stopped:
+                    _submit_one(executor)
 
     assert done == count, f"Expected to create {count}, actually {done}"

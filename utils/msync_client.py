@@ -99,6 +99,13 @@ class MsyncClient:
         self.last_muc_error_name: Optional[str] = None
         self.last_muc_reason: Optional[str] = None
         self.last_login_ntp_key: Optional[str] = getattr(options, "ntp_key", None)
+        self._muc_wait_event = threading.Event()
+        self._muc_wait_operation: Optional[str] = None
+        self._muc_wait_room_id: Optional[str] = None
+        self._muc_wait_meta_id: Optional[int] = None
+        self._muc_wait_result: Optional[bool] = None
+        self._muc_wait_error: Optional[str] = None
+        self._muc_wait_lock = threading.Lock()
 
         self._lz4_encode_enabled = False
         self._lz4_decode_enabled = False
@@ -392,6 +399,35 @@ class MsyncClient:
             except Exception:
                 continue
 
+    def _handle_muc_wait_ack(self, ms: msync_pb2.MSync, dl: msync_pb2.CommSyncDL) -> None:
+        del ms
+        if not (hasattr(dl, "meta_id") and dl.HasField("meta_id") and hasattr(dl, "status") and dl.HasField("status")):
+            return
+
+        ack_meta_id = int(dl.meta_id)
+        code = int(getattr(dl.status, "error_code", 0))
+        reason = str(getattr(dl.status, "reason", "") or "")
+        try:
+            code_name = msync_pb2.Status.ErrorCode.Name(code)
+        except Exception:
+            code_name = f"UNKNOWN_{code}"
+
+        with self._muc_wait_lock:
+            if self._muc_wait_operation != "JOIN" or self._muc_wait_meta_id != ack_meta_id:
+                return
+            self.last_muc_error_code = code
+            self.last_muc_error_name = code_name
+            self.last_muc_reason = reason
+            self._muc_wait_result = code == 0
+            self._muc_wait_error = None if code == 0 else f"{code_name}: {reason}"
+            self._muc_wait_event.set()
+
+    def _clear_muc_wait_state(self) -> None:
+        with self._muc_wait_lock:
+            self._muc_wait_operation = None
+            self._muc_wait_room_id = None
+            self._muc_wait_meta_id = None
+
     # --------------- auth ---------------
     def _build_login_msg(self, username: str, password: str) -> msync_pb2.MSync:
         if not password:
@@ -613,9 +649,6 @@ class MsyncClient:
     def join_chatroom(self, room_id: str, timeout: float = 10.0, strict_response: bool = False) -> bool:
         if not self.is_logged_in:
             raise RuntimeError("not logged in")
-        if self._rx_thread and self._rx_thread.is_alive():
-            raise RuntimeError("join_chatroom must be called before start_receiving")
-
         self.last_muc_error_code = None
         self.last_muc_error_name = None
         self.last_muc_reason = None
@@ -639,13 +672,22 @@ class MsyncClient:
         meta_from.app_key = self.appkey
         meta_from.name = self.current_username
         meta_from.domain = "easemob.com"
-        # 对齐参考实现：Meta.to 仅设置 MUC 服务域名。
+        # 对齐参考实现：MUC JOIN 的外层 Meta.to 仅带 MUC 服务域名，聊天室 ID 在 MUCBody.muc_id。
         meta_to = getattr(meta, "to")
         meta_to.domain = "conference.easemob.com"
         meta.payload = muc.SerializeToString()
 
         ul = msync_pb2.CommSyncUL()
         ul.meta.CopyFrom(meta)
+
+        if strict_response:
+            with self._muc_wait_lock:
+                self._muc_wait_event.clear()
+                self._muc_wait_operation = "JOIN"
+                self._muc_wait_room_id = room_jid.name
+                self._muc_wait_meta_id = meta_id
+                self._muc_wait_result = None
+                self._muc_wait_error = None
 
         ms = msync_pb2.MSync()
         ms.version = msync_pb2.MSync.MSYNC_V1
@@ -662,6 +704,18 @@ class MsyncClient:
             self.last_muc_reason = "join request sent"
             return True
 
+        if self._rx_thread and self._rx_thread.is_alive():
+            if self._muc_wait_event.wait(timeout=timeout):
+                with self._muc_wait_lock:
+                    result = bool(self._muc_wait_result)
+                self._clear_muc_wait_state()
+                return result
+            self._clear_muc_wait_state()
+            self.last_muc_error_code = -1
+            self.last_muc_error_name = "TIMEOUT"
+            self.last_muc_reason = f"no JOIN response within {timeout}s"
+            return False
+
         deadline = time.time() + timeout
         while time.time() < deadline:
             packet = self._recv_packet(timeout=max(0.001, deadline - time.time()))
@@ -677,20 +731,13 @@ class MsyncClient:
 
             # 优先使用 meta_id 对应的状态作为 JOIN 结果。
             if hasattr(dl, "meta_id") and dl.HasField("meta_id") and int(dl.meta_id) == meta_id:
-                code = 0
-                reason = ""
-                if hasattr(dl, "status") and dl.HasField("status"):
-                    code = int(getattr(dl.status, "error_code", 0))
-                    reason = str(getattr(dl.status, "reason", "") or "")
-                try:
-                    code_name = msync_pb2.Status.ErrorCode.Name(code)
-                except Exception:
-                    code_name = f"UNKNOWN_{code}"
-                self.last_muc_error_code = code
-                self.last_muc_error_name = code_name
-                self.last_muc_reason = reason
-                return code == 0
+                self._handle_muc_wait_ack(packet, dl)
+                with self._muc_wait_lock:
+                    result = bool(self._muc_wait_result)
+                self._clear_muc_wait_state()
+                return result
 
+        self._clear_muc_wait_state()
         self.last_muc_error_code = -1
         self.last_muc_error_name = "TIMEOUT"
         self.last_muc_reason = f"no JOIN response within {timeout}s"
@@ -1012,6 +1059,11 @@ class MsyncClient:
             if self.on_sync_ql_received:
                 next_key = int(dl.next_key) if dl.HasField("next_key") else 0
                 self.on_sync_ql_received(queue_key, len(metas), next_key, bool(getattr(dl, "is_last", False)))
+        except Exception:
+            pass
+
+        try:
+            self._handle_muc_wait_ack(ms, dl)
         except Exception:
             pass
 

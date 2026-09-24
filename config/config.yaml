@@ -1,4 +1,4 @@
-active_env: tke  # 当前激活环境名，对应下方 rest.<name> 与 locust.<name> 块
+active_env: imqalite  # 当前激活环境名，对应下方 rest.<name> 与 locust.<name> 块
 
 headers:
   accept: application/json  # 通用 Accept 请求头
@@ -10,7 +10,7 @@ data_seed:
   user_pad: 0  # 用户编号补零位数，0 表示不补零
   user_timeout_s: 15  # REST 调用超时（秒）
   create_users_start: 1  # 批量创建用户起始编号（含）
-  create_users_end: 1000  # 批量创建用户结束编号（含）
+  create_users_end: 400  # 批量创建用户结束编号（含）
   create_users_batch: 50  # 每批创建用户数（通常 1..50）
   create_users_concurrency: 5  # 批量创建用户并发请求数
   friends_count: 1  # 导入好友数量
@@ -18,12 +18,12 @@ data_seed:
   block_user_prefix: yctest  # 用户黑名单目标用户名前缀
   block_user_count: 50  # 用户黑名单目标数量，每批最多 50 个
   metadata_org: easemob-demo  # metadata 接口请求头：组织
-  metadata_app: wang01  # metadata 接口请求头：应用
+  metadata_app: stwang06164  # metadata 接口请求头：应用
   metadata_role: admin-user  # metadata 接口请求头：角色
   room_id: room_1  # 聊天室 ID 种子（生成 room_1..room_N 等）
-  group_id: 100_group_1  # 群组 ID 种子（生成 group_1..group_N 等）
-  group_count: 10  # 批量创建群组数量
-  group_members_per_group: 100  # 每个群组成员数，成员用户名使用 user_prefix + 编号
+  group_id: group_1  # 群组 ID 种子（生成 group_1..group_N 等）
+  group_count: 200  # 批量创建群组数量
+  group_members_per_group: 5  # 每个群组成员数，成员用户名使用 user_prefix + 编号
 
 rest:
   qa:
@@ -50,6 +50,18 @@ rest:
     app_name: wang  # 应用名
     users_path: /users  # 用户相关 REST 路径前缀
     app_key: 100260423254379#wang  # 应用密钥
+  od:
+    rest_url: http://101.43.255.69:31203 # OD REST 网关地址
+    org_name: easemob  # 租户组织名（数字 org）
+    app_name: yctest  # 应用名
+    users_path: /users  # 用户相关 REST 路径前缀
+    app_key: easemob#yctest  # 应用密钥
+  imqalite:
+    rest_url: http://nginx.im-qa-lite.svc.cluster.local  # 本机 kubectl port-forward svc/nginx 18080:80
+    org_name: imqalite  # 租户组织名
+    app_name: e2e01  # 应用名
+    users_path: /users  # 用户相关 REST 路径前缀
+    app_key: imqalite#e2e01  # 应用密钥
 
 locust:
   scenes:
@@ -65,8 +77,8 @@ locust:
       enable_receive_metrics: false  # 默认关闭下行解析指标，降低压测端开销
 
     - name: chatroom-online-small  # 默认聊天室摸高压测场景（可被 LOCUST_CHATROOM_SCENE 覆盖）
-      room_count: 1  # 聊天室数量默认值（可被 --room-count 覆盖）
-      users_per_room: 6  # 每房在线人数默认值（可被 --users-per-room 覆盖）
+      room_count: 3000  # 聊天室数量默认值（可被 --room-count 覆盖）
+      users_per_room: 10000  # 每房在线人数默认值（可被 --users-per-room 覆盖）
       sender_per_room: 1  # 每房发送者人数默认值（可被 --sender-per-room 覆盖）
       room_msg_rps: 10  # 每房发送速率默认值（条/秒，可被 --room-msg-rps 覆盖）
 #      send_batch_duration_s: 1  # 每批连续发送时长（秒）
@@ -78,7 +90,7 @@ locust:
 
   client_resource: locust  # 长连接登录 resource / client 标识
   debug: false  # 是否开启调试日志（依脚本实现）
-  console_log: true  # 是否在控制台输出连接等业务日志
+  console_log: false  # 是否在控制台输出连接等业务日志
   enable_lz4_compression: true  # 是否声明 transport 级 LZ4 并在协商后启用
   msync_compress_algorimth: 0  # 外层 MSync.compress_algorimth，0 表示不压缩
   ntp_key: ""  # Provision.ntp_key，默认留空，按需由服务端/环境注入
@@ -118,6 +130,19 @@ locust:
   tke:
     mode: tcp  # 长连接传输：tcp | websocket
     host: msync-gateway.easemob-sandbox.svc.cluster.local  # MSync 接入域名或 IP
+    port: 4300  # MSync 端口
+    path: /im  # websocket 模式下的路径
+    use_ssl: false  # 是否 TLS
+  
+  od:
+    mode: tcp  # 长连接传输：tcp | websocket
+    host: 101.43.255.69  # MSync 接入域名或 IP
+    port: 31205  # MSync 端口
+    path: /im  # websocket 模式下的路径
+    use_ssl: false  # 是否 TLS
+  imqalite:
+    mode: tcp  # 长连接传输：tcp | websocket；造数据只用 REST，本机长连接需另做 msync port-forward
+    host: msync-gateway.im-qa-lite.svc.cluster.local  # MSync 接入域名或 IP
     port: 4300  # MSync 端口
     path: /im  # websocket 模式下的路径
     use_ssl: false  # 是否 TLS

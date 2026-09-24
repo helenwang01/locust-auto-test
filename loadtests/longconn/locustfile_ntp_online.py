@@ -25,6 +25,7 @@ from utils.msync_client import MsyncClient
 
 @events.init_command_line_parser.add_listener
 def _(parser):
+    parser.add_argument("--user-start-index", type=int, default=1, help="first account index, for example 10000 uses yc10000")
     parser.add_argument("--ntp-key", type=str, default="", help="覆盖 config 中的 ntp_key；空则使用 config 默认值")
     parser.add_argument(
         "--enable-lz4-compression",
@@ -58,6 +59,7 @@ class NtpScenarioConfig:
     enable_lz4_compression: bool
     msync_compress_algorimth: int
     ntp_key: str
+    user_start_index: int
 
 
 class ConnectKwargs(TypedDict):
@@ -107,7 +109,7 @@ def _connect_kwargs(cfg: NtpScenarioConfig) -> ConnectKwargs:
 
 
 def _load_runtime_scenario(environment) -> NtpScenarioConfig:
-    global _SCENARIO_CACHE
+    global _SCENARIO_CACHE, _USER_COUNTER
     with _SCENARIO_CACHE_LOCK:
         if _SCENARIO_CACHE is not None:
             return _SCENARIO_CACHE
@@ -128,6 +130,12 @@ def _load_runtime_scenario(environment) -> NtpScenarioConfig:
         if cli_disable_lz4:
             enable_lz4_compression = False
 
+        user_start_index = int(getattr(parsed, "user_start_index", 1) or 1)
+        if user_start_index < 1:
+            raise RuntimeError("--user-start-index must be >= 1")
+
+        _USER_COUNTER = count(user_start_index)
+
         _SCENARIO_CACHE = NtpScenarioConfig(
             user_prefix=lc.user_prefix,
             pad=lc.user_pad,
@@ -144,6 +152,7 @@ def _load_runtime_scenario(environment) -> NtpScenarioConfig:
             enable_lz4_compression=enable_lz4_compression,
             msync_compress_algorimth=lc.msync_compress_algorimth,
             ntp_key=ntp_key,
+            user_start_index=user_start_index,
         )
         return _SCENARIO_CACHE
 

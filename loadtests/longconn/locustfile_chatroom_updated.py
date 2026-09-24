@@ -26,6 +26,7 @@ for p in (ROOT, ROOT / "src"):
 from loadtests.common.config_center import LoadtestConfigCenter
 from loadtests.common.locust_runtime import (
     cli_num_users,
+    env_flag,
     global_user_index_for_worker,
     local_worker_count,
     local_worker_index,
@@ -849,7 +850,7 @@ class ChatroomOnlineUser(User):
         if self.is_surplus_user:
             return
         try:
-            if self.user_idx <= min(5, self._ring_total):
+            if env_flag("LOCUST_SHOW_USER_MAPPING") and self.user_idx <= min(5, self._ring_total):
                 print(
                     "[chatroom_online_user_mapping]",
                     {

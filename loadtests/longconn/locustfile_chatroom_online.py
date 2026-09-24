@@ -28,6 +28,7 @@ from loadtests.common.config_center import LoadtestConfigCenter
 from loadtests.common.longconn_cli import add_longconn_transport_args, resolve_longconn_transport
 from loadtests.common.locust_runtime import (
     cli_num_users,
+    env_flag,
     global_user_index_for_worker,
     local_worker_count,
     local_worker_index,
@@ -45,6 +46,10 @@ def _(parser):
     parser.add_argument("--chatroom-room-seed", type=str, default="", help="聊天室 ID 起点，例如 room_10 会生成 room_10..room_N")
     parser.add_argument("--user-start-index", type=int, default=1, help="用户编号起点，例如 100000 会从 yc100000 开始")
     parser.add_argument("--chatroom-message", type=str, default="", help="聊天室消息正文，空则使用 config 中默认")
+    parser.add_argument("--chatroom-send-schedule", type=str, default="", help="开始发送后的每房 sender 放量阶梯，例如 0:1,60:2")
+    parser.add_argument("--chatroom-send-start-users-per-room", type=int, default=1, help="每房初始发送用户数；兼容启动脚本")
+    parser.add_argument("--chatroom-send-step-users-per-room", type=int, default=1, help="每房每阶梯增加发送用户数；兼容启动脚本")
+    parser.add_argument("--chatroom-send-step-interval-s", type=float, default=60.0, help="每房发送用户阶梯间隔秒数；兼容启动脚本")
     parser.add_argument("--chatroom-message-multiplier", type=int, default=1, help="聊天室消息正文重复倍数；最终发送正文为 message * multiplier")
     parser.add_argument(
         "--chatroom-message-bytes",
@@ -63,6 +68,11 @@ def _(parser):
         choices=("text", "custom"),
         default="custom",
         help="聊天室消息类型：text=文本消息，custom=自定义消息；默认 custom 保持历史行为",
+    )
+    parser.add_argument(
+        "--chatroom-strict-join-response",
+        action="store_true",
+        help="加入聊天室后等待并打印服务端 JOIN 回应；默认异步发送即成功",
     )
     parser.add_argument(
         "--enable-lz4-compression",
@@ -148,6 +158,8 @@ class ChatroomScenarioConfig:
     message_bytes: int
     message_pattern: str
     message_type: str
+    send_schedule: tuple[tuple[float, int], ...]
+    max_active_senders_per_room: int
     app_key: str
     host: str
     port: int
@@ -163,6 +175,7 @@ class ChatroomScenarioConfig:
     chatroom_ids: tuple[str, ...]
     enable_receive_metrics: bool
     enable_ack_metrics: bool
+    strict_join_response: bool
 
 
 @dataclass(frozen=True)
@@ -256,10 +269,16 @@ def _local_online_users_count() -> int:
 
 
 def _target_online_users() -> int:
+    """发消息门闩目标人数：房间矩阵内的全部用户（room_count * users_per_room）。
+
+    ``-u`` 若因 worker 对齐被抬高，只取与场景配置的较小值，避免等不到 surplus。
+    """
     cfg = _SCENARIO_CACHE
     if cfg is None:
         return 0
     configured_total = cfg.room_count * cfg.users_per_room
+    if configured_total < 1:
+        return 0
     if _RUN_TARGET_USERS is not None and _RUN_TARGET_USERS >= 1:
         return min(_RUN_TARGET_USERS, configured_total)
     return configured_total
@@ -289,6 +308,92 @@ def _enable_send_start(environment: Any, *, online_users: int, target_total_user
                 "source": source,
             },
         )
+
+
+def _parse_duration_s(raw: str, path: str) -> float:
+    value = str(raw).strip().lower()
+    if not value:
+        raise RuntimeError(f"{path} 不能为空")
+    multiplier = 1.0
+    if value.endswith("ms"):
+        multiplier = 0.001
+        value = value[:-2]
+    elif value.endswith("s"):
+        value = value[:-1]
+    elif value.endswith("m"):
+        multiplier = 60.0
+        value = value[:-1]
+    elif value.endswith("h"):
+        multiplier = 3600.0
+        value = value[:-1]
+    try:
+        seconds = float(value) * multiplier
+    except ValueError as exc:
+        raise RuntimeError(f"{path} 时间格式错误: {raw}") from exc
+    if seconds < 0:
+        raise RuntimeError(f"{path} 必须 >= 0，当前={raw}")
+    return seconds
+
+
+def _parse_send_schedule(raw: str) -> tuple[tuple[float, int], ...]:
+    text = str(raw or "").strip()
+    if not text:
+        raise RuntimeError("--chatroom-send-schedule 不能为空")
+
+    points: list[tuple[float, int]] = []
+    for item in text.split(","):
+        part = item.strip()
+        if not part:
+            continue
+        offset_raw, sep, count_raw = part.partition(":")
+        if not sep:
+            raise RuntimeError(f"--chatroom-send-schedule 格式错误: {part}，应为 秒:每房人数")
+        offset_s = _parse_duration_s(offset_raw, "--chatroom-send-schedule")
+        try:
+            count = int(str(count_raw).strip())
+        except ValueError as exc:
+            raise RuntimeError(f"--chatroom-send-schedule 人数格式错误: {part}") from exc
+        if count < 0:
+            raise RuntimeError(f"--chatroom-send-schedule 人数必须 >= 0，当前={part}")
+        points.append((offset_s, count))
+
+    if not points:
+        raise RuntimeError("--chatroom-send-schedule 至少需要一个阶梯")
+    points.sort(key=lambda p: p[0])
+    return tuple(points)
+
+
+def _build_default_send_schedule(
+    *,
+    sender_per_room: int,
+    start_users: int,
+    step_users: int,
+    step_interval_s: float,
+) -> tuple[tuple[float, int], ...]:
+    if start_users > sender_per_room:
+        raise RuntimeError("--chatroom-send-start-users-per-room 不能大于 --sender-per-room")
+    points: list[tuple[float, int]] = []
+    current = start_users
+    offset = 0.0
+    while current < sender_per_room:
+        points.append((offset, current))
+        current += step_users
+        offset += step_interval_s
+    points.append((offset, sender_per_room))
+    return tuple(points)
+
+
+def _active_senders_per_room(cfg: ChatroomScenarioConfig) -> int:
+    if not _SEND_START_EVENT.is_set() or _SEND_START_MONO is None:
+        return 0
+    elapsed_s = max(0.0, time.monotonic() - _SEND_START_MONO)
+    active = 0
+    for offset_s, count in cfg.send_schedule:
+        if elapsed_s >= offset_s:
+            active = count
+        else:
+            break
+    return min(active, cfg.max_active_senders_per_room)
 
 
 def _maybe_broadcast_send_start(environment: Any) -> None:
@@ -490,8 +595,13 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
         message_bytes_raw = getattr(parsed, "chatroom_message_bytes", 0)
         message_pattern_raw = str(getattr(parsed, "chatroom_message_pattern", "formal") or "formal").strip().lower()
         message_type_raw = str(getattr(parsed, "chatroom_message_type", "custom") or "custom").strip().lower()
+        send_schedule_raw = str(getattr(parsed, "chatroom_send_schedule", "") or "").strip()
+        send_start_users_per_room = int(getattr(parsed, "chatroom_send_start_users_per_room", 1) or 1)
+        send_step_users_per_room = int(getattr(parsed, "chatroom_send_step_users_per_room", 1) or 1)
+        send_step_interval_s = float(getattr(parsed, "chatroom_send_step_interval_s", 60.0) or 60.0)
         enable_receive_metrics = bool(getattr(parsed, "enable_receive_metrics", False))
         enable_ack_metrics = bool(getattr(parsed, "enable_ack_metrics", False))
+        strict_join_response = bool(getattr(parsed, "chatroom_strict_join_response", False))
         enable_lz4_cli = bool(getattr(parsed, "enable_lz4_compression", False))
         disable_lz4_cli = bool(getattr(parsed, "disable_lz4_compression", False))
 
@@ -525,6 +635,23 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             raise RuntimeError("--chatroom-message-pattern 必须是 formal、repeat 或 random")
         if message_type_raw not in ("text", "custom"):
             raise RuntimeError("--chatroom-message-type 必须是 text 或 custom")
+        if send_start_users_per_room < 1:
+            raise RuntimeError("--chatroom-send-start-users-per-room 必须 >= 1")
+        if send_step_users_per_room < 1:
+            raise RuntimeError("--chatroom-send-step-users-per-room 必须 >= 1")
+        if send_step_interval_s <= 0:
+            raise RuntimeError("--chatroom-send-step-interval-s 必须 > 0")
+        send_schedule = (
+            _parse_send_schedule(send_schedule_raw)
+            if send_schedule_raw
+            else _build_default_send_schedule(
+                sender_per_room=sender_per_room,
+                start_users=send_start_users_per_room,
+                step_users=send_step_users_per_room,
+                step_interval_s=send_step_interval_s,
+            )
+        )
+        max_active_senders_per_room = min(sender_per_room, max(count for _offset_s, count in send_schedule))
         host, port, mode, use_ssl, path = resolve_longconn_transport(parsed, lc)
 
         base_message = msg or cr.message or lc.message
@@ -557,6 +684,8 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             message_bytes=message_bytes,
             message_pattern=message_pattern_raw,
             message_type=message_type_raw,
+            send_schedule=send_schedule,
+            max_active_senders_per_room=max_active_senders_per_room,
             app_key=lc.app_key,
             host=host,
             port=port,
@@ -572,6 +701,7 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             chatroom_ids=room_ids,
             enable_receive_metrics=enable_receive_metrics,
             enable_ack_metrics=enable_ack_metrics,
+            strict_join_response=strict_join_response,
         )
         return _SCENARIO_CACHE
 
@@ -624,6 +754,7 @@ class ChatroomOnlineUser(User):
             self.room_id = ""
             self.room_pos = 0
             self.is_sender = False
+            self.sender_rank = 0
             self.client = None
             self.is_online = False
             self._last_online_users_report_second = -1
@@ -645,6 +776,7 @@ class ChatroomOnlineUser(User):
         self.room_id = self.cfg.chatroom_ids[room_seq - 1]
         self.room_pos = ((self.user_idx - 1) % self.cfg.users_per_room) + 1
         self.is_sender = self.room_pos <= self.cfg.sender_per_room
+        self.sender_rank = self.room_pos if self.is_sender else 0
 
         self.client: Optional[MsyncClient] = None
         self.is_online = False
@@ -771,8 +903,10 @@ class ChatroomOnlineUser(User):
                         f"host={self.cfg.host}:{self.cfg.port}; mode={self.cfg.mode}; app_key={self.cfg.app_key}"
                     ),
                 )
+            if self.cfg.strict_join_response:
+                client.start_receiving(lambda _msg: None, emit_metrics=self.cfg.enable_receive_metrics)
             connect_stage = "join_chatroom"
-            if not client.join_chatroom(self.room_id):
+            if not client.join_chatroom(self.room_id, strict_response=self.cfg.strict_join_response):
                 raise ChatroomConnectError(
                     connect_stage,
                     (
@@ -792,10 +926,9 @@ class ChatroomOnlineUser(User):
         self.is_online = True
         self._connect_exhausted = False
         self._next_send_at_mono = None
-        if self.is_sender:
-            self._send_enabled_at_mono = time.monotonic() + random.uniform(3.0, 5.0)
-        else:
-            self._send_enabled_at_mono = None
+        # 发消息门闩：必须等全员建连并收到 chatroom_send_start 后再错峰，
+        # 不能按「个人建连时间」提前武装，否则会在拉起阶段就开始发。
+        self._send_enabled_at_mono = None
 
         with _ONLINE_USERS_LOCK:
             _ONLINE_USERS.add(self.username)
@@ -826,6 +959,7 @@ class ChatroomOnlineUser(User):
             "target_total_users": self._ring_total,
             "active_rooms": self.cfg.room_count,
             "sender_per_room": self.cfg.sender_per_room,
+            "active_senders_per_room": _active_senders_per_room(self.cfg),
             "room_msg_rps": self.cfg.room_msg_rps,
         }
 
@@ -851,6 +985,7 @@ class ChatroomOnlineUser(User):
                 "room_count": self.cfg.room_count,
                 "room_msg_rps": self.cfg.room_msg_rps,
                 "sender_per_room": self.cfg.sender_per_room,
+                "send_schedule": self.cfg.send_schedule,
             },
         )
 
@@ -884,7 +1019,7 @@ class ChatroomOnlineUser(User):
         if self.is_surplus_user:
             return
         try:
-            if self.user_idx <= min(5, self._ring_total):
+            if env_flag("LOCUST_SHOW_USER_MAPPING") and self.user_idx <= min(5, self._ring_total):
                 print(
                     "[chatroom_online_user_mapping]",
                     {
@@ -893,6 +1028,7 @@ class ChatroomOnlineUser(User):
                         "user_idx": self.user_idx,
                         "username": self.username,
                         "room_id": self.room_id,
+                        "sender_rank": self.sender_rank,
                         "is_sender": self.is_sender,
                     },
                 )
@@ -925,12 +1061,22 @@ class ChatroomOnlineUser(User):
             self._flush_metric_queue()
             return
 
+        if self.sender_rank > _active_senders_per_room(self.cfg):
+            gevent_sleep(0.05)
+            self._flush_metric_queue()
+            return
+
+        # 全员进房齐套前只保活/上报，不发聊天室消息。
         if not _SEND_START_EVENT.is_set():
             gevent_sleep(0.05)
             self._flush_metric_queue()
             return
 
-        if self._send_enabled_at_mono is not None and time.monotonic() < self._send_enabled_at_mono:
+        if self._send_enabled_at_mono is None:
+            base = _SEND_START_MONO if _SEND_START_MONO is not None else time.monotonic()
+            self._send_enabled_at_mono = base + random.uniform(3.0, 5.0)
+
+        if time.monotonic() < self._send_enabled_at_mono:
             gevent_sleep(0.05)
             return
 

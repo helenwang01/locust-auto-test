@@ -143,11 +143,9 @@ def test_create_chatrooms_for_loadtest(config_center, data_seed_config, rest_cli
     room_ids = _build_room_ids(data_seed_config.room_id, room_count)
 
     owner_override = config_center.cfg.get("locust", {}).get("chatroom_owner")
-    owner = str(owner_override).strip() if owner_override else _fmt_user(
-        data_seed_config.user_prefix, 1, data_seed_config.user_pad
-    )
+    owner = str(owner_override).strip() if owner_override else "tst"
     timeout = data_seed_config.user_timeout_s
-    max_users = 1200000
+    max_users = 100000
 
     print(f"[create-chatrooms] target_count={len(room_ids)}, owner={owner}, room_id_start={room_ids[0]}")
 
@@ -158,9 +156,9 @@ def test_create_chatrooms_for_loadtest(config_center, data_seed_config, rest_cli
             "roomid": room_id,
             "name": f"聊天室{room_id}",
             "maxusers": max_users,
-            "owner": "tst",
+            "owner": owner,
             "members": [],
-            "roles": {"admin": ["tst"]},
+            "roles": {"admin": [owner]},
         }
 
         try:

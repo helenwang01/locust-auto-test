@@ -6,6 +6,13 @@ import os
 from typing import Any
 
 
+def env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def cli_num_users(environment: Any) -> int | None:
     """读取本次运行的 ``-u`` / ``--users``（Locust 2.x 为 parsed_options.num_users）。"""
     parsed = getattr(environment, "parsed_options", None)

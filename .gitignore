@@ -12,6 +12,9 @@ Desktop/
 __pycache__/
 **/__pycache__/
 *.pyc
+pressure-bot/
+pressure-bot/logs/
+backups/
 record/
 .vscode
 .venv

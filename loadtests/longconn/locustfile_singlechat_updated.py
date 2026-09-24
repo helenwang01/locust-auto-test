@@ -27,6 +27,7 @@ from loadtests.common.config_center import LoadtestConfigCenter
 from loadtests.common.longconn_cli import add_longconn_transport_args, resolve_longconn_transport
 from loadtests.common.locust_runtime import (
     cli_num_users,
+    env_flag,
     global_user_index_for_worker,
     local_worker_count,
     local_worker_index,
@@ -68,6 +69,12 @@ def _(parser):
             "active sender schedule after all users are online, format seconds:count,seconds:count; "
             "empty defaults to 100 users every 5 minutes until all users"
         ),
+    )
+    parser.add_argument(
+        "--singlechat-send-start-delay-s",
+        type=float,
+        default=0.0,
+        help="seconds to wait after all target users are online before enabling message sends",
     )
     parser.add_argument(
         "--singlechat-send-step-users",
@@ -152,6 +159,7 @@ class TcpSingleChatConfig:
     message_multiplier: int
     message_bytes: int
     message_pattern: str
+    send_start_delay_s: float
     send_schedule: tuple[tuple[float, int], ...]
     max_active_senders: int
     app_key: str
@@ -192,6 +200,7 @@ _ONLINE_USERS_READY_REPORTED = False
 _ONLINE_USERS_READY_LOCK = threading.Lock()
 _SEND_START_EVENT = threading.Event()
 _SEND_START_MONO: float | None = None
+_SEND_READY_MONO: float | None = None
 _SEND_START_REPORTED = False
 _SEND_START_REPORTED_LOCK = threading.Lock()
 _WORKER_ONLINE_COUNTS: dict[str, int] = {}
@@ -345,14 +354,22 @@ def _enable_send_start(environment: Any, *, online_users: int, target_total_user
 
 
 def _maybe_broadcast_send_start(environment: Any) -> None:
+    global _SEND_READY_MONO
     runner = getattr(environment, "runner", None)
     target_total_users = _target_online_users()
     if target_total_users < 1 or _SEND_START_EVENT.is_set():
         return
+    cfg = _SCENARIO_CACHE
+    send_start_delay_s = cfg.send_start_delay_s if cfg is not None else 0.0
 
     if isinstance(runner, MasterRunner):
         online_users = _total_reported_online_users()
         if online_users >= target_total_users:
+            now = time.monotonic()
+            if _SEND_READY_MONO is None:
+                _SEND_READY_MONO = now
+            if now - _SEND_READY_MONO < send_start_delay_s:
+                return
             _enable_send_start(
                 environment,
                 online_users=online_users,
@@ -370,6 +387,11 @@ def _maybe_broadcast_send_start(environment: Any) -> None:
     elif isinstance(runner, LocalRunner):
         online_users = _local_online_users_count()
         if online_users >= target_total_users:
+            now = time.monotonic()
+            if _SEND_READY_MONO is None:
+                _SEND_READY_MONO = now
+            if now - _SEND_READY_MONO < send_start_delay_s:
+                return
             _enable_send_start(
                 environment,
                 online_users=online_users,
@@ -513,6 +535,7 @@ def _load_runtime_scenario(environment) -> TcpSingleChatConfig:
         message_bytes = int(getattr(parsed, "singlechat_message_bytes", 0) or 0)
         message_pattern = str(getattr(parsed, "singlechat_message_pattern", "repeat") or "repeat").strip().lower()
         send_schedule_raw = str(getattr(parsed, "singlechat_send_schedule", "") or "").strip()
+        send_start_delay_s = float(getattr(parsed, "singlechat_send_start_delay_s", 0.0) or 0.0)
         send_step_users = int(getattr(parsed, "singlechat_send_step_users", 100) or 100)
         send_step_interval_s = float(getattr(parsed, "singlechat_send_step_interval_s", 300.0) or 300.0)
         msg = str(getattr(parsed, "singlechat_message", "") or "").strip()
@@ -533,6 +556,8 @@ def _load_runtime_scenario(environment) -> TcpSingleChatConfig:
             raise RuntimeError("--singlechat-message-bytes must be >= 0")
         if message_pattern not in ("repeat", "random"):
             raise RuntimeError("--singlechat-message-pattern must be repeat or random")
+        if send_start_delay_s < 0:
+            raise RuntimeError("--singlechat-send-start-delay-s must be >= 0")
         send_schedule = (
             _parse_send_schedule(send_schedule_raw)
             if send_schedule_raw
@@ -571,6 +596,7 @@ def _load_runtime_scenario(environment) -> TcpSingleChatConfig:
             message_multiplier=message_multiplier,
             message_bytes=message_bytes,
             message_pattern=message_pattern,
+            send_start_delay_s=send_start_delay_s,
             send_schedule=send_schedule,
             max_active_senders=max_active_senders,
             app_key=lc.app_key,
@@ -855,6 +881,7 @@ class TcpSingleChatUser(User):
             context={
                 "active_senders": active_senders,
                 "max_active_senders": self.cfg.max_active_senders,
+                "send_start_delay_s": self.cfg.send_start_delay_s,
                 "send_schedule": self.cfg.send_schedule,
                 "message_interval_s": self.cfg.message_interval_s,
                 "target_send_rps": target_send_rps,
@@ -874,7 +901,7 @@ class TcpSingleChatUser(User):
         if self.is_surplus_user:
             return
         try:
-            if self.user_idx <= min(5, self._ring_total):
+            if env_flag("LOCUST_SHOW_USER_MAPPING") and self.user_idx <= min(5, self._ring_total):
                 print(
                     "[singlechat_online_user_mapping]",
                     {

@@ -49,6 +49,29 @@ def _build_group_ids(seed_group_id: str, group_count: int) -> List[str]:
     return [f"group_{i}" for i in range(1, group_count + 1)]
 
 
+def _is_idempotent_group_exists(status_code: int, body: Any, text: str) -> bool:
+    if status_code not in (400, 409):
+        return False
+
+    low = (text or "").lower()
+    if all(k in low for k in ("group", "exist")):
+        return True
+
+    if isinstance(body, dict):
+        fields = (
+            body.get("error"),
+            body.get("error_description"),
+            body.get("exception"),
+            body.get("message"),
+            body.get("desc"),
+        )
+        msg = " ".join(str(v) for v in fields if v is not None).lower()
+        if all(k in msg for k in ("group", "exist")):
+            return True
+
+    return False
+
+
 @pytest.mark.create_group
 class TestCreateGroup:
     def test_create_one_group_with_200_members(self, data_seed_config, rest_client):
@@ -58,9 +81,11 @@ class TestCreateGroup:
         assert members_per_group >= 1
         timeout = data_seed_config.user_timeout_s
         created_group_ids: List[str] = []
+        created_count = 0
+        existed_count = 0
 
         for group_idx in range(1, group_count + 1):
-            group_custom_id = f"200_group_{group_idx}"
+            group_custom_id = f"5_group_{group_idx}"
             start_idx = ((group_idx - 1) * members_per_group) + 1
             owner = f"{data_seed_config.user_prefix}{start_idx}"
             member_start_idx = start_idx + 1
@@ -78,7 +103,7 @@ class TestCreateGroup:
                 "groupid": group_custom_id,
                 "members": [],
                 "mute": False,
-                "scale": "large",
+                "scale": "normal",
                 "allowinvites": True,
                 "max_users": 200,
                 "public": True,
@@ -110,12 +135,24 @@ class TestCreateGroup:
                 body = None
 
             if not ok:
-                snippet = (resp.text or "")[:300]
+                text = resp.text or ""
+                if _is_idempotent_group_exists(resp.status_code, body, text):
+                    existed_count += 1
+                    created_group_ids.append(group_custom_id)
+                    print(
+                        "[create-group] "
+                        f"{group_idx}/{group_count} groupid={group_custom_id} already exists; "
+                        "skip member add and continue"
+                    )
+                    continue
+
+                snippet = text[:300]
                 pytest.fail(f"HTTP {resp.status_code} create group {group_idx}/{group_count} failed: {snippet}")
 
             group_id = _extract_group_id(body)
             assert group_id, f"group id missing in response: {body}"
             created_group_ids.append(group_id)
+            created_count += 1
             added_count = 0
             batches = _chunks(members_to_add, GROUP_MEMBER_BATCH_SIZE)
 
@@ -170,7 +207,10 @@ class TestCreateGroup:
                 f"batch_added={added_count}, member_range={members[0] if members else '-'}..{members[-1] if members else '-'}"
             )
 
-        print(f"[create-group] created_groups={created_group_ids}")
+        print(
+            f"[create-group] created_groups={created_group_ids}, "
+            f"created={created_count}, existed={existed_count}"
+        )
 
     def test_delete_groups_by_group_count(self, data_seed_config, rest_client):
         group_count = data_seed_config.group_count

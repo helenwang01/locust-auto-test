@@ -27,6 +27,7 @@ from loadtests.common.locust_runtime import (
     local_worker_count,
     local_worker_index,
 )
+from apis.token_api import get_token
 from utils.msync_client import MsyncClient
 from utils.rest_client import RestClient
 
@@ -297,6 +298,7 @@ class ChatroomRestOnlineUser(User):
             self._target_send_rps_reported = True
             self._next_send_at_mono = None
             self.rest_client = None
+            self.user_token = ""
             return
         self.username = _fmt_user(self.cfg.user_prefix, self.user_idx, self.cfg.pad)
         self.secret = self.cfg.password
@@ -317,6 +319,7 @@ class ChatroomRestOnlineUser(User):
         self._target_send_rps_reported = False
         self._next_send_at_mono: Optional[float] = None
         self.rest_client = RestClient.from_config(_CENTER.cfg)
+        self.user_token = ""
 
     def _fire_event(self, name: str, exception: Optional[Exception] = None, response_time: float = 0.0, context=None):
         events.request.fire(
@@ -338,6 +341,23 @@ class ChatroomRestOnlineUser(User):
             except queue.Empty:
                 break
             self._fire_event(name=name, response_time=rt, context=ctx, exception=exc)
+
+    def _user_authorization(self) -> str:
+        if not self.user_token:
+            self.user_token = get_token(self.username, self.secret)
+        return f"Bearer {self.user_token}"
+
+    def _join_chatroom_by_rest(self) -> float:
+        started = time.monotonic()
+        resp = self.rest_client.post(
+            f"/chatrooms/{self.room_id}/apply",
+            authorization=self._user_authorization(),
+            timeout=10.0,
+        )
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        if not (200 <= resp.status_code < 300):
+            raise RuntimeError(f"REST join chatroom failed: HTTP {resp.status_code}: {resp.text[:300]}")
+        return elapsed_ms
 
     def _connect(self):
         if self.client is not None and self.is_online:
@@ -401,13 +421,13 @@ class ChatroomRestOnlineUser(User):
                     f"reason={client.last_login_reason}; "
                     f"host={self.cfg.host}:{self.cfg.port}; mode={self.cfg.mode}; app_key={self.cfg.app_key}"
                 )
-            if not client.join_chatroom(self.room_id):
-                raise RuntimeError(
-                    f"join chatroom failed: user={self.username}, room_id={self.room_id}, "
-                    f"code={client.last_muc_error_code}({client.last_muc_error_name}), reason={client.last_muc_reason}"
-                )
+            join_elapsed_ms = self._join_chatroom_by_rest()
             client.start_receiving(lambda _msg: None, emit_metrics=self.cfg.enable_receive_metrics)
-            self._enqueue_metric("join_chatroom", context={"user": self.username, "room_id": self.room_id})
+            self._enqueue_metric(
+                "join_chatroom",
+                response_time=join_elapsed_ms,
+                context={"user": self.username, "room_id": self.room_id, "join": "rest"},
+            )
         except Exception:
             client.disconnect()
             raise
