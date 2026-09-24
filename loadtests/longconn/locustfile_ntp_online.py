@@ -138,8 +138,8 @@ def _load_runtime_scenario(environment) -> NtpScenarioConfig:
 
         _SCENARIO_CACHE = NtpScenarioConfig(
             user_prefix=lc.user_prefix,
-            pad=lc.user_pad,
-            password=lc.user_password,
+            pad=lc.pad,
+            password=lc.password,
             app_key=lc.app_key,
             host=lc.host,
             port=lc.port,
