@@ -15,29 +15,17 @@
 locust -f loadtests/http/locustfile_speech_transcriptions.py --headless -u 20 -r 5 -t 5m --csv out/speech_transcriptions
 ```
 
-一键脚本（推荐）：
+一键脚本：
 
 ```bash
-scripts/run_speech_pressure.sh 20 5 5m
+scripts/speech/run_speech_pressure.sh 20 5 5m
 ```
 
-指定总 QPS（可选）：
-
-```bash
-scripts/run_speech_pressure.sh 1000 20 15m 180 0
-```
-
-也可直接在 locust 命令里传：
-
-```bash
-locust -f loadtests/http/locustfile_speech_transcriptions.py --headless -u 1000 -r 20 -t 15m --target-qps 180 --shape-hold-seconds 0 --csv out/speech_transcriptions
-```
+当前转写入口没有 `--target-qps`、`--shape-hold-seconds`。用户 `wait_time` 为 `constant(0)`，按 Locust 用户数持续打请求，没有按总 QPS 控速。`make run-speech` 直接跑同一条 locustfile，默认用户数、爬升和时长与上面这条命令相同，不经过包装脚本。
 
 说明：
 
-- 用户数与爬升由 `-u/-r` 控制（Load Shape 使用 common options）
-- 用户行为模型会按 `target_qps / 当前在线用户数` 动态控速
-- `shape-hold-seconds` 为 0 表示由 `-t` 控制结束时间
+- 用户数与爬升由 `-u/-r` 控制，结束时间由 `-t` 控制
 
 说明：
 
@@ -125,62 +113,67 @@ locust -f loadtests/longconn/locustfile_chatroom_online.py --headless \
 ```
 
 配置说明：
-- 聊天室场景读取 `locust.scenes` 中 `name: jingqi-chatroom`
+- 长连接聊天室场景由 `chatroom_longconn_scene()` 选择：显式场景名，否则环境变量 `LOCUST_CHATROOM_SCENE`，否则默认 `chatroom-online-small`。
+- `jingqi-chatroom` 若带 `room_tiers`，属于直播分层场景。配置中心会拒绝把它用于本入口，并提示不要指向 `jingqi-chatroom`。
 - `-u/-r/-t` 以 Locust 运行参数为准（命令行或 Web UI）
 - 其余聊天室参数支持“命令行扩展参数覆盖 + config 场景默认值”：
   - `room_count` / `users_per_room` / `sender_per_room` / `room_msg_rps`
+- 场景里缺省时，配置中心对行为参数有默认值，例如 `sender_per_room=1`、`room_msg_rps=18`。连接地址、AppKey 等关键字段缺失仍会报错。
 - 聊天室 ID 由 `data_seed.room_id` + `room_count` 自动生成
   - 例如 `room_id=room_1`、`room_count=20` -> `room_1..room_20`
+- `ROOM_MSG_RPS` / `--room-msg-rps` 是每个活动发送者的发送速率。入口把发送间隔设为 `task_interval_s = 1.0 / room_msg_rps`。发送者都在发且没有被阻塞时，单房目标速率约为 `活动发送者数 × room_msg_rps`。这不是“每房总共 room_msg_rps 条/秒”，也不是实测速率。
 
 分布式 K8s 压测建议：
-- `scripts/start_chatroom_pressure.sh` 默认使用 `loadtests/longconn/locustfile_chatroom_online.py`。
+- `scripts/chatroom/start_chatroom_pressure.sh` 默认使用 `loadtests/longconn/locustfile_chatroom_online.py`。
 - `WORKER_PROCESSES_PER_POD` 控制每个 worker Pod 内启动多少个 Locust worker 进程。
 - `EXPECT_WORKERS` 是 master 等待接入的 worker 进程总数；脚本按 `EXPECT_WORKERS / WORKER_PROCESSES_PER_POD` 自动选择 `worker-0..N`。
-- 压测结果与问题沉淀见 [record/](../record/README.md)
+- 压测结果放在 `record/`（该目录不入库）。
 
 启动脚本参数顺序：
 
 ```text
-scripts/start_chatroom_pressure.sh USERS SPAWN_RATE RUN_TIME ROOM_COUNT USERS_PER_ROOM SENDER_PER_ROOM ROOM_MSG_RPS EXPECT_WORKERS
+scripts/chatroom/start_chatroom_pressure.sh USERS SPAWN_RATE RUN_TIME ROOM_COUNT USERS_PER_ROOM SENDER_PER_ROOM ROOM_MSG_RPS EXPECT_WORKERS
 ```
 
 参数说明：
 
 | 参数 | 含义 |
 |---|---|
-| `USERS` | Locust 总虚拟用户数，即目标在线连接数 |
+| `USERS` | Locust 总虚拟用户数。目标在线连接数不超过 `ROOM_COUNT * USERS_PER_ROOM` |
 | `SPAWN_RATE` | 每秒启动的用户数 |
 | `RUN_TIME` | 压测持续时间，例如 `20m` |
 | `ROOM_COUNT` | 聊天室数量 |
 | `USERS_PER_ROOM` | 每个聊天室配置的在线用户数 |
 | `SENDER_PER_ROOM` | 每个聊天室中作为发送者的用户数 |
-| `ROOM_MSG_RPS` | 每个聊天室目标发送速率，单位为条/秒 |
+| `ROOM_MSG_RPS` | 每个活动发送者的目标速率，单位为条/秒。单房合计见上文 |
 | `EXPECT_WORKERS` | master 期望接入的 Locust worker 进程总数 |
 
 示例：
 
 ```bash
 WORKER_PROCESSES_PER_POD=3 \
-  scripts/start_chatroom_pressure.sh 3000 100 20m 1 300 2 5 18
+  scripts/chatroom/start_chatroom_pressure.sh 300 100 20m 1 300 2 5 18
 ```
 
 这个示例表示：
-- 目标启动 `3000` 个虚拟用户，每秒拉起 `100` 个，运行 `20m`。
-- 配置 `1` 个聊天室，每个聊天室 `300` 个用户，其中 `2` 个发送者。
-- 每个聊天室目标发送速率是 `5` 条/秒。
+- 用户池容量是 `1 * 300 = 300`，`USERS=300` 与该容量一致。每秒拉起 `100` 个，运行 `20m`。
+- `1` 个聊天室，其中 `2` 个发送者。
+- 每个活动发送者目标 `5` 条/秒。两名发送者都在发且没有阻塞时，单房大约 `10` 条/秒，不是 `5` 条/秒。
 - master 等待 `18` 个 worker 进程；每个 worker Pod 起 `3` 个进程，所以会使用 `6` 个 worker Pod。
-- 注意 `USERS` 通常应小于等于 `ROOM_COUNT * USERS_PER_ROOM`，否则用户池配置和目标在线用户数不一致。
+- `USERS` 应小于等于 `ROOM_COUNT * USERS_PER_ROOM`。大于该容量时，多出来的用户不在房间矩阵里，不能把 `USERS` 直接当成在线连接数。
 
 停止同一组压测进程：
 
 ```bash
 WORKER_PROCESSES_PER_POD=3 \
-  scripts/stop_chatroom_pressure.sh 18
+  scripts/chatroom/stop_chatroom_pressure.sh 18
 ```
 
 停止脚本参数说明：
 - `18` 是本次启动时的 `EXPECT_WORKERS`。
 - `WORKER_PROCESSES_PER_POD=3` 必须和启动时保持一致；脚本会按 `18 / 3 = 6` 自动停止 `worker-0..worker-5` 和 master 上的 Locust 进程。
+
+`make run-tcp` / `make run-ws` 使用 `loadtests/longconn/locustfile_singlechat_online.py`，分别加 `--longconn-mode tcp` 和 `--longconn-mode websocket`。`make run-speech` 直接跑转写 locustfile，不经过语音包装脚本。`make docs-check` 调用 `scripts/tools/check_doc_links.py`。
 
 ### 聊天室文本消息 updated 脚本
 

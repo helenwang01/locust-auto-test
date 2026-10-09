@@ -5,9 +5,13 @@
 用途：
 - 发送聊天室文本消息：`MessageBody.Type.CHATROOM + Content.Type.TEXT`
 - 消息正文会追加递增序号：`seq` 为跨 sender 的全局递增序号，`local_seq` 为单 sender 本地序号
-- 支持按参数指定文本消息大小倍数，`CHATROOM_MESSAGE_KB=N` 表示发送 `N * config.message`
+- 文本大小有两种模式，字节模式优先。包装脚本默认传 `CHATROOM_MESSAGE_BYTES=80`，此时 `--chatroom-message-bytes > 0`，不会按 `CHATROOM_MESSAGE_KB` 重复消息。要用倍数模式，必须显式设 `CHATROOM_MESSAGE_BYTES=0`，再设 `CHATROOM_MESSAGE_KB=N`（发送 `N * config.message`；`0` 表示 1 份原始 message）
 - 等全部目标用户登录并加入聊天室后，再开始发送聊天室消息
-- 支持发送人数阶梯递增；默认开始发送后立刻允许 10 个 sender，10 分钟允许 15 个 sender，20 分钟允许 20 个 sender，每个 active sender 1 条/秒
+- 发送人数阶梯有两套默认值，不要混用：
+  - 原生入口 `--chatroom-send-schedule` 默认 `0:10,600:15,1200:20`：开始发送后立刻 10 人、第 10 分钟 15 人、第 20 分钟 20 人。这一档最多 20 个 sender
+  - 包装脚本未设置 `CHATROOM_SEND_SCHEDULE` 时不使用上一档。它按 `CHATROOM_SEND_STEP_USERS`（默认 100）和 `CHATROOM_SEND_STEP_INTERVAL_S`（默认 60 秒）生成阶梯，最终人数默认等于 `USERS`（可用 `CHATROOM_FINAL_SENDERS` 覆盖）
+- 阶梯时间从允许开始发送时计算。运行时间不够时，后面的阶梯到不了
+- 每个 active sender 的默认间隔是 `SENDER_MESSAGE_INTERVAL_S=1.0`（1 条/秒）
 - 使用独立启动/停止脚本，避免影响原 `locustfile_chatroom_online.py`
 - master 默认输出 CSV 报告到 `/tmp/logs`
 
@@ -16,7 +20,7 @@
 推荐使用封装脚本：
 
 ```bash
-scripts/start_chatroom_updated_pressure.sh 30000 100 20m 60 500 2 5 12
+scripts/chatroom/start_chatroom_updated_pressure.sh 30000 100 20m 60 500 2 5 12
 ```
 
 参数顺序：
@@ -79,7 +83,7 @@ locust -f loadtests/longconn/locustfile_chatroom_updated.py \
 ## 停止
 
 ```bash
-scripts/stop_chatroom_updated_pressure.sh 12
+scripts/chatroom/stop_chatroom_updated_pressure.sh 12
 ```
 
 ## CSV 报告
@@ -111,19 +115,20 @@ CSV 文件含义：
 CSV_PREFIX=/tmp/logs/chatroom_text \
 ENABLE_ACK_METRICS=true \
 ENABLE_RECEIVE_METRICS=false \
+CHATROOM_MESSAGE_BYTES=0 \
+CHATROOM_MESSAGE_KB=1 \
 CHATROOM_SEND_SCHEDULE=0:10,600:15,1200:20 \
 SENDER_MESSAGE_INTERVAL_S=1.0 \
-CHATROOM_MESSAGE_KB=1 \
-scripts/start_chatroom_updated_pressure.sh 30000 100 20m 60 500 2 5 12
+scripts/chatroom/start_chatroom_updated_pressure.sh 30000 100 20m 60 500 2 5 12
 ```
 
 说明：
 - `CSV_PREFIX` 默认 `/tmp/logs/chatroom_updated`，脚本会在 master Pod 中自动 `mkdir -p`。
-- `ENABLE_ACK_METRICS` 默认 `false`；设为 `true` 后 master/worker 都会加 `--enable-ack-metrics`，报告中出现 `send_to_ack`，可作为发送文本消息到服务端 ACK 的响应时间。
+- `ENABLE_ACK_METRICS` 默认 `false`；设为 `true` 后 master/worker 都会加 `--enable-ack-metrics`，报告中出现 `send_to_ack`，可作为发送文本消息到服务端 ACK 的响应时间。未开启时，报告里没有这项不能当成发送失败。
 - `ENABLE_RECEIVE_METRICS` 默认 `false`；设为 `true` 后开启下行收包解析指标，开销更高。
-- `CHATROOM_SEND_SCHEDULE` 默认 `0:10,600:15,1200:20`，含义是开始发送后立刻允许 10 人发、第 10 分钟允许 15 人发、第 20 分钟允许 20 人发，直到压测结束。
+- 不设置 `CHATROOM_SEND_SCHEDULE` 时，包装脚本自动生成阶梯，而不是原生默认的 `0:10,600:15,1200:20`。要复现原生 10/15/20 人档，必须像上面一样显式传入，并确认 `RUN_TIME` 长于最后一档的偏移。
 - `SENDER_MESSAGE_INTERVAL_S` 默认 `1.0`，表示每个 active sender 每秒 1 条。
-- `CHATROOM_MESSAGE_KB` 默认 `0`，表示使用 1 份 config 中原始 `message`；设置为正整数 N 时发送 `N * config.message`，并追加递增序号元信息。
+- `CHATROOM_MESSAGE_BYTES` 默认 `80`。大于 0 时覆盖 `CHATROOM_MESSAGE_KB`。`CHATROOM_MESSAGE_KB` 默认 `0`（1 份原始 `message`）；只有 `CHATROOM_MESSAGE_BYTES=0` 时，正整数 N 才表示发送 `N * config.message`。
 
 ## 指标口径
 
@@ -131,9 +136,9 @@ scripts/start_chatroom_updated_pressure.sh 30000 100 20m 60 500 2 5 12
 - master 负责汇总 worker 上报的 Locust request event，并生成 UI/console/CSV 报告。
 - worker 会周期性向 master 上报本 worker 进程已入房在线数；master 汇总达到目标在线数后广播 `chatroom_send_start`，sender 收到开始信号后才发消息。
 - 目标在线数优先使用本次 Locust `-u/--users`，并且不超过 `room_count * users_per_room`。
-- sender 候选按全局用户序号选择，默认最多 20 个 sender；当前允许发送人数由 `CHATROOM_SEND_SCHEDULE` 按开始发送后的 elapsed 时间决定。
-- 递增消息序号按 `global_seq=(local_seq-1)*max_active_senders+sender_rank` 生成，避免 20 个 sender 各自从 `seq=1` 开始造成重复。
-- 消息大小由 `CHATROOM_MESSAGE_KB` / `--chatroom-message-kb` 控制；脚本先重复 config 中的 `message`，再追加递增序号元信息。
+- sender 候选按全局用户序号选择。原生默认阶梯最多 20 个 sender；包装脚本未指定阶梯时，最终发送者数默认等于 `USERS`。当前允许发送人数由实际传入的 `--chatroom-send-schedule` 按开始发送后的 elapsed 时间决定。
+- 递增消息序号按 `global_seq=(local_seq-1)*max_active_senders+sender_rank` 生成，避免多个 sender 各自从 `seq=1` 开始造成重复。
+- 消息大小：`--chatroom-message-bytes > 0` 时按该 UTF-8 字节数生成正文，并按字节大小处理序号元信息，忽略倍数。否则由 `CHATROOM_MESSAGE_KB` / `--chatroom-message-kb` 重复 config 中的 `message`，再追加递增序号元信息。
 - 成功率、失败率从 `*_stats.csv` 的 `Request Count` 与 `Failure Count` 计算。
 - `connect_error`、`send_error` 带 exception，会计入失败。
 - `chatroom_send_start` 是全局开始发送事件，`response_time` 字段放的是开始发送时的在线数，不是响应时间。

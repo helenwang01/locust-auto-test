@@ -28,14 +28,14 @@ Usage:
   $0 [USERS] [SPAWN_RATE] [RUN_TIME] [HOST] [PORT] [KEY] [EXPECT_WORKERS] [EXTRA_ARGS...]
 
 Examples:
-  $0 30000 100 20m tke-sdb-msync-im1.easemob.com 4123 'test-ntp-secret-key-32-bytes!!!!' 2
-  NTP_HOST=tke-sdb-msync-im1.easemob.com NTP_KEY='test-ntp-secret-key-32-bytes!!!!' $0
+  $0 30000 100 20m msync-gateway.easemob-sandbox.svc.cluster.local 4123 'test-ntp-secret-key-32-bytes!!!!' 2
+  NTP_HOST=msync-gateway.easemob-sandbox.svc.cluster.local NTP_KEY='test-ntp-secret-key-32-bytes!!!!' $0
 
 Environment:
   NTP_USERS=${NTP_USERS:-30000}
   NTP_SPAWN_RATE=${NTP_SPAWN_RATE:-100}
   NTP_RUN_TIME=${NTP_RUN_TIME:-20m}
-  NTP_HOST=${NTP_HOST:-tke-sdb-msync-im1.easemob.com}
+  NTP_HOST=${NTP_HOST:-<unset; locustfile falls back to msync-gateway.easemob-sandbox.svc.cluster.local>}
   NTP_PORT=${NTP_PORT:-4123}
   NTP_KEY=<hidden>
   NTP_EXPECT_WORKERS=${NTP_EXPECT_WORKERS:-<auto>}

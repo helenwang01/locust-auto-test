@@ -16,7 +16,7 @@
 推荐通过脚本：
 
 ```bash
-scripts/start_ntp_pressure.sh 30000 100 20m
+scripts/ntp/start_ntp_pressure.sh 30000 100 20m
 ```
 
 最简模板：
@@ -25,13 +25,13 @@ scripts/start_ntp_pressure.sh 30000 100 20m
 NTP_HOST=msync-proxy.easemob-sandbox.svc.cluster.local \
 NTP_PORT=4123 \
 NTP_KEY='test-ntp-secret-key-32-bytes!!!!' \
-scripts/start_ntp_pressure.sh
+scripts/ntp/start_ntp_pressure.sh
 ```
 
 如果要显式指定参数，也可以直接传位置参数：
 
 ```bash
-scripts/start_ntp_pressure.sh \
+scripts/ntp/start_ntp_pressure.sh \
   30000 \
   100 \
   20m \
@@ -44,7 +44,7 @@ scripts/start_ntp_pressure.sh \
 可传参覆盖：
 
 ```bash
-scripts/start_ntp_pressure.sh 30000 100 20m msync-proxy.easemob-sandbox.svc.cluster.local 4123 'test-ntp-secret-key-32-bytes!!!!' 2
+scripts/ntp/start_ntp_pressure.sh 30000 100 20m msync-proxy.easemob-sandbox.svc.cluster.local 4123 'test-ntp-secret-key-32-bytes!!!!' 2
 ```
 
 参数顺序：
@@ -52,7 +52,7 @@ scripts/start_ntp_pressure.sh 30000 100 20m msync-proxy.easemob-sandbox.svc.clus
 - `USERS`：总用户数，默认 `30000`
 - `SPAWN_RATE`：每秒启动用户数，默认 `100`
 - `RUN_TIME`：压测时长，默认 `20m`
-- `HOST`：NTP 服务 host，默认读取 `NTP_HOST`
+- `HOST`：NTP 服务 host。来自第 4 个位置参数或 `NTP_HOST`。包装脚本不设默认 host
 - `PORT`：NTP 服务端口，默认 `4123`
 - `KEY`：NTP 32 字节密钥，默认读取 `NTP_KEY`
 - `EXPECT_WORKERS`：master 期望 worker 数，默认按 `worker pod 数 x 每 pod 进程数` 自动计算
@@ -69,10 +69,12 @@ scripts/start_ntp_pressure.sh 30000 100 20m msync-proxy.easemob-sandbox.svc.clus
 - `NTP_TARGET_QPS`
 - `NTP_STOP_ON_PARSE_FAILURE`
 
-默认 `HOST` 为 `tke-sdb-msync-im1.easemob.com`。
+CLI 和 `NTP_HOST` 都未设置时，原生入口回退到 `msync-gateway.easemob-sandbox.svc.cluster.local`。包装脚本不另设默认 host。要打到别的地址，传第 4 个位置参数或 `NTP_HOST`。
+
+本入口不读配置中心，也不读 `locust.<active_env>`。
 
 ## 停止
 
 ```bash
-scripts/stop_ntp_pressure.sh
+scripts/ntp/stop_ntp_pressure.sh
 ```

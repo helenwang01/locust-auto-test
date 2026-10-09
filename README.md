@@ -7,9 +7,6 @@
 统一规则见主规范：
 - [docs/specs/core.md](./docs/specs/core.md)
 
-统一文档入口：
-- [docs/README.md](./docs/README.md)
-
 ## 快速开始
 1. 配置
 - 编辑 `config/config.yaml` 与 `config/.env`（YAML）
@@ -36,20 +33,20 @@ locust -f loadtests/longconn/locustfile_singlechat_online.py --headless -u 20 -r
 ```
 
 5. 长连接聊天室压测
-- 推荐使用 `scripts/start_chatroom_pressure.sh` 启动分布式压测。
+- 推荐使用 `scripts/chatroom/start_chatroom_pressure.sh` 启动分布式压测。
 - 聊天室文本消息 updated 脚本见 [locustfile_chatroom_updated-README.md](loadtests/locustfile_chatroom_updated-README.md)。
 - 该脚本默认支持每个 worker Pod 起多个 worker 进程，适合把单 Pod CPU 推到更高利用率。
-- 压测记录、问题记录与代码改动记录统一放在 [record/](./record/README.md)。
+- 压测记录放在 `record/`（该目录不入库）。
 
 6. NTP 压测
-- 推荐使用 `scripts/start_ntp_pressure.sh` 启动分布式压测。
+- 推荐使用 `scripts/ntp/start_ntp_pressure.sh` 启动分布式压测。未传 host 时，入口回退到 `msync-gateway.easemob-sandbox.svc.cluster.local`。
 - 参数顺序见 [loadtests/ntp/README.md](./loadtests/ntp/README.md)。
 - NTP 协议包独立放在 `utils/ntp/`，不与业务 protobuf 混用。
-- 最简用法：`NTP_HOST=... NTP_PORT=4123 NTP_KEY=... scripts/start_ntp_pressure.sh`
+- 最简用法：`NTP_HOST=... NTP_PORT=4123 NTP_KEY=... scripts/ntp/start_ntp_pressure.sh`
 
 ## 目录
 - `docs/specs/core.md`：唯一主规范（SSOT）
-- `docs/`：文档导航与规范目录说明
+- `docs/specs/`：主规范
 - `agents/`：角色职责清单（不重复规则）
 - `skills/`：操作模板（不重复规则）
 - `loadtests/`：HTTP 与长连接压测脚本
