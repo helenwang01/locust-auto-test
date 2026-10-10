@@ -32,7 +32,7 @@
 - 每个字段必须附注释，明确用途与单位（如 `_s` 表示秒）。
 
 ### 2.5 默认值策略
-- 连接与身份类关键字段缺失必须直接报错，例如 REST 地址、AppKey、长连接 host/port（在没有 CLI 覆盖时）。
+- 连接与身份类关键字段缺失必须直接报错，例如 REST 地址、AppKey、长连接 `locust.host` / `locust.port`。host 和 port 以 `config/config.yaml` 里当前 `active_env` 对应的 `locust` 环境块为准。
 - 场景行为参数可以有显式默认值，缺省不等于配置错误。例如聊天室长连接场景未写时，`sender_per_room` 默认 `1`，`room_msg_rps` 默认 `18`。
 - 文档必须写明某个默认值属于“关键字段”还是“行为默认”。不能把所有默认值都当成缺陷，也不能靠删掉默认值来消掉和本文的文字差异。
 
@@ -55,13 +55,12 @@
 
 ### 4.1 HTTP 压测
 - 脚本：`loadtests/http/locustfile_speech_transcriptions.py` / `loadtests/http/locustfile_speech_recognitions.py`
-- `host` 必须从 `rest.<active_env>.rest_url` 派生。
-- 失败日志必须包含可定位信息（状态码、URL、错误类型、响应片段）。
+- `host` 从 `rest.<active_env>.rest_url` 派生。
+- 语音识别失败信息包含状态码、URL 和响应片段。语音转写把失败交给 Locust 请求失败记录，没有再拼这段日志。
 
 ### 4.2 长连接压测
 - 单聊入口示例：`loadtests/longconn/locustfile_singlechat_online.py`。聊天室、群聊各自有独立 locustfile，不共用这一个文件。
-- 连接参数默认来自 `locust.<active_env>` 的 `mode`、`host`、`port`、`path`、`use_ssl`。
-- 使用长连接 CLI 的脚本可以用命令行覆盖，优先级高于配置：`--longconn-mode`、`--longconn-host`、`--longconn-port`、`--longconn-path`、`--longconn-use-ssl`、`--longconn-no-ssl`。未传的字段仍用配置。`ws` 视为 websocket；`wss` 视为 websocket 且开启 SSL。
+- 连接参数来自 `config/config.yaml` 里 `locust.<active_env>` 的 `mode`、`host`、`port`、`path`、`use_ssl`。host 和 port 必须写在这个环境块里。
 - 其它行为参数来自 `locust` 场景字段（以配置中心定义为准），并可由该 locustfile 自己的 CLI 覆盖。
 - 长连接场景中的 REST 依赖配置（token、造数据）必须来自统一配置中心，不允许脚本内自行拼接。纯 NTP 入口不适用本条。
 
@@ -87,5 +86,5 @@
   - `tests/test_loadtests_config_center.py`
 
 ## 7. 文档维护规范
-- 规则只写在本文件；`agents/` 与 `skills/` 仅写执行清单。
+- 规则只写在本文件。
 - 脚本路径或配置字段变化时，同步更新本文件和仓库根目录 `README.md`。

@@ -39,8 +39,11 @@ Environment:
   NTP_PORT=${NTP_PORT:-4123}
   NTP_KEY=<hidden>
   NTP_EXPECT_WORKERS=${NTP_EXPECT_WORKERS:-<auto>}
-NTP_TARGET_QPS=${NTP_TARGET_QPS:-0}
+  NTP_TARGET_QPS=${NTP_TARGET_QPS:-0}
   NTP_STOP_ON_PARSE_FAILURE=${NTP_STOP_ON_PARSE_FAILURE:-false}
+
+NTP_TARGET_QPS 是全部 worker 进程的合计。每个 worker 进程实际拿到 合计/进程数。
+host、port、key 和 QPS 通过进程环境传给 master 与 worker，日志不输出 key。
 
 K8s:
   NS=${NS}
@@ -58,10 +61,16 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   exit 0
 fi
 
-run_exec() {
+run_locust() {
   local pod="$1"
-  shift
-  kubectl exec -n "$NS" "$pod" -- sh -lc "$*"
+  local qps="$2"
+  local script="$3"
+  kubectl exec -n "$NS" "$pod" -- env \
+    "NTP_HOST=${HOST_EFFECTIVE}" \
+    "NTP_PORT=${PORT}" \
+    "NTP_KEY=${KEY}" \
+    "NTP_TARGET_QPS=${qps}" \
+    sh -lc "$script"
 }
 
 worker_pod_count=${#WORKER_PODS[@]}
@@ -77,21 +86,14 @@ if [[ "${WORKER_PROCESSES_PER_POD}" -lt 1 ]]; then
   exit 1
 fi
 
-if [[ -n "${HOST}" ]]; then
-  EXTRA_ARGS=(--ntp-host "${HOST}" "${EXTRA_ARGS[@]-}")
-fi
-if [[ -n "${PORT}" ]]; then
-  EXTRA_ARGS=(--ntp-port "${PORT}" "${EXTRA_ARGS[@]-}")
-fi
-if [[ -n "${KEY}" ]]; then
-  EXTRA_ARGS=(--ntp-key "${KEY}" "${EXTRA_ARGS[@]-}")
-fi
-if [[ -n "${NTP_TARGET_QPS:-}" && "${NTP_TARGET_QPS:-0}" != "0" ]]; then
-  EXTRA_ARGS=(--target-qps "${NTP_TARGET_QPS}" "${EXTRA_ARGS[@]-}")
-fi
+CLI_ARGS=()
 if [[ "${NTP_STOP_ON_PARSE_FAILURE:-false}" == "true" ]]; then
-  EXTRA_ARGS=(--stop-on-parse-failure "${EXTRA_ARGS[@]-}")
+  CLI_ARGS+=(--stop-on-parse-failure)
 fi
+if ((${#EXTRA_ARGS[@]})); then
+  CLI_ARGS+=("${EXTRA_ARGS[@]}")
+fi
+CLI_ARGS_STR="${CLI_ARGS[*]-}"
 
 TOTAL_QPS="${NTP_TARGET_QPS:-0}"
 PER_PROCESS_QPS="${TOTAL_QPS}"
@@ -102,34 +104,36 @@ total_processes = float("${TOTAL_WORKER_PROCESSES}")
 print(total_qps / total_processes if total_processes > 0 else total_qps)
 PY
   )
-  EXTRA_ARGS=(--target-qps "${PER_PROCESS_QPS}" "${EXTRA_ARGS[@]-}")
 fi
+HOST_EFFECTIVE="${HOST:-msync-gateway.easemob-sandbox.svc.cluster.local}"
 
 echo "[ntp-run] master=${MASTER_POD}"
 echo "[ntp-run] workers=${WORKER_PODS[*]}"
-echo "[ntp-run] users=${USERS} spawn_rate=${SPAWN_RATE} run_time=${RUN_TIME} expect_workers=${EXPECT_WORKERS} worker_processes_per_pod=${WORKER_PROCESSES_PER_POD} total_worker_processes=${TOTAL_WORKER_PROCESSES} host=${HOST:-${NTP_HOST:-msync-gateway.easemob-sandbox.svc.cluster.local}} port=${PORT:-${NTP_PORT:-4123}} total_qps=${TOTAL_QPS} per_process_qps=${PER_PROCESS_QPS} stop_on_parse_failure=${NTP_STOP_ON_PARSE_FAILURE:-false}"
+echo "[ntp-run] users=${USERS} spawn_rate=${SPAWN_RATE} run_time=${RUN_TIME} expect_workers=${EXPECT_WORKERS} worker_processes_per_pod=${WORKER_PROCESSES_PER_POD} total_worker_processes=${TOTAL_WORKER_PROCESSES} host=${HOST_EFFECTIVE} port=${PORT} key=<hidden> total_qps=${TOTAL_QPS} per_process_qps=${PER_PROCESS_QPS} stop_on_parse_failure=${NTP_STOP_ON_PARSE_FAILURE:-false}"
 
+worker_script="
+  i=1
+  while [ \"\$i\" -le \"${WORKER_PROCESSES_PER_POD}\" ]; do
+    nohup ${WORKER_CMD} ${CLI_ARGS_STR} \\
+      > /tmp/ntp-worker-\$(hostname)-\${i}.log 2>&1 < /dev/null &
+    i=\$((i + 1))
+  done
+"
 worker_pids=()
 for pod in "${WORKER_PODS[@]}"; do
-  run_exec "$pod" "
-    i=1
-    while [ \"\$i\" -le \"${WORKER_PROCESSES_PER_POD}\" ]; do
-      nohup ${WORKER_CMD} \
-        > /tmp/ntp-worker-\$(hostname)-\${i}.log 2>&1 < /dev/null &
-      i=\$((i + 1))
-    done
-  " &
+  run_locust "$pod" "${PER_PROCESS_QPS}" "$worker_script" &
   worker_pids+=($!)
 done
 
 wait "${worker_pids[@]}"
 
-run_exec "$MASTER_POD" "
-  nohup ${MASTER_CMD} \
-    -u ${USERS} \
-    -r ${SPAWN_RATE} \
-    -t ${RUN_TIME} \
-    ${EXTRA_ARGS[*]:-} \
+master_script="
+  nohup ${MASTER_CMD} \\
+    -u ${USERS} \\
+    -r ${SPAWN_RATE} \\
+    -t ${RUN_TIME} \\
+    ${CLI_ARGS_STR} \\
     > /tmp/ntp-master.log 2>&1 < /dev/null &
   echo \$!
 "
+run_locust "$MASTER_POD" "0" "$master_script"
