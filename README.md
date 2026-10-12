@@ -46,9 +46,6 @@ locust -f loadtests/longconn/locustfile_singlechat_online.py --headless -u 20 -r
 
 ## 目录
 - `docs/specs/core.md`：唯一主规范（SSOT）
-- `docs/specs/`：主规范
-- `agents/`：角色职责清单（不重复规则）
-- `skills/`：操作模板（不重复规则）
 - `loadtests/`：HTTP 与长连接压测脚本
 - `apis/`：REST API 封装
 - `utils/`：配置与基础能力

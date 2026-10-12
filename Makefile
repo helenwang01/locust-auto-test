@@ -26,4 +26,4 @@ run-speech:
 
 .PHONY: docs-check
 docs-check:
-	$(PY) scripts/tools/check_doc_links.py README.md docs agents skills loadtests
+	$(PY) scripts/tools/check_doc_links.py README.md docs loadtests
