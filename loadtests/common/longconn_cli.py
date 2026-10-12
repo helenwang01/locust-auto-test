@@ -12,6 +12,14 @@ def add_longconn_transport_args(parser) -> None:
     parser.add_argument("--longconn-no-ssl", action="store_true")
 
 
+def require_configured_endpoint(host: str, port: int) -> None:
+    """Fail when a script has no transport CLI and the config omitted host or port."""
+    if not str(host or "").strip():
+        raise RuntimeError("locust.host 缺失，且没有 CLI 覆盖")
+    if int(port) < 1:
+        raise RuntimeError("locust.port 缺失或非法，且没有 CLI 覆盖")
+
+
 def resolve_longconn_transport(parsed: Any, lc: Any) -> tuple[str, str, int, bool, str]:
     mode_raw = str(getattr(parsed, "longconn_mode", "") or "").strip().lower()
     host_raw = str(getattr(parsed, "longconn_host", "") or "").strip()

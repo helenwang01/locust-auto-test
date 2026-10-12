@@ -24,6 +24,8 @@ for p in (ROOT, ROOT / "src"):
         sys.path.insert(0, sp)
 
 from loadtests.common.config_center import LoadtestConfigCenter
+from loadtests.common.longconn_cli import require_configured_endpoint
+from loadtests.longconn.chatroom_target import target_send_rps
 from loadtests.common.locust_runtime import (
     cli_num_users,
     env_flag,
@@ -499,6 +501,7 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             raise RuntimeError("--chatroom-message-bytes 必须 >= 0")
         if sender_message_interval_s <= 0:
             raise RuntimeError("--sender-message-interval-s 必须 > 0")
+        require_configured_endpoint(lc.host, lc.port)
 
         base_message = msg or cr.message or lc.message
         if message_bytes > 0:
@@ -602,7 +605,8 @@ class ChatroomOnlineUser(User):
             self._connect_retry_cooldown_s = 0.0
             self._metric_q = queue.SimpleQueue()
             self._send_seq = 0
-            self._target_send_rps_reported = True
+            self._peak_target_reported = True
+            self._reported_active_senders = -1
             self._next_send_at_mono = None
             self._send_enabled_at_mono = None
             self._connect_exhausted = True
@@ -625,7 +629,8 @@ class ChatroomOnlineUser(User):
         self._connect_retry_cooldown_s = _CONNECT_RETRY_COOLDOWN_S * (0.8 + 0.4 * random.random())
         self._metric_q: queue.SimpleQueue[tuple[str, float, dict, Optional[Exception]]] = queue.SimpleQueue()
         self._send_seq = 0
-        self._target_send_rps_reported = False
+        self._peak_target_reported = False
+        self._reported_active_senders: Optional[int] = None
         self._next_send_at_mono: Optional[float] = None
         self._send_enabled_at_mono: Optional[float] = None
         self._connect_exhausted = False
@@ -813,21 +818,38 @@ class ChatroomOnlineUser(User):
         self._fire_event("online_users", response_time=float(current_online_users), context=context)
 
     def _report_target_send_rps_once(self) -> None:
-        if self.user_idx != 1 or self._target_send_rps_reported:
+        if self.user_idx != 1:
             return
-        self._target_send_rps_reported = True
-        peak_target_rps = self.cfg.max_active_senders / self.cfg.task_interval_s
+        per_sender_rps = 1.0 / self.cfg.task_interval_s
+        peak = target_send_rps(self.cfg.max_active_senders, per_sender_rps)
+        if not self._peak_target_reported:
+            self._peak_target_reported = True
+            self._fire_event(
+                "peak_target_send_rps",
+                response_time=peak,
+                context={
+                    "target_kind": "peak",
+                    "max_active_senders": self.cfg.max_active_senders,
+                    "send_schedule": self.cfg.send_schedule,
+                    "sender_message_interval_s": self.cfg.task_interval_s,
+                    "peak_target_rps": peak,
+                },
+            )
+        active_senders = _active_sender_count(self.cfg)
+        if active_senders < 1 or self._reported_active_senders == active_senders:
+            return
+        self._reported_active_senders = active_senders
+        current = target_send_rps(active_senders, per_sender_rps)
         self._fire_event(
             "target_send_rps",
-            response_time=peak_target_rps,
+            response_time=current,
             context={
-                "max_active_senders": self.cfg.max_active_senders,
+                "target_kind": "current",
+                "active_senders": active_senders,
+                "current_target_rps": current,
+                "peak_target_rps": peak,
                 "send_schedule": self.cfg.send_schedule,
                 "sender_message_interval_s": self.cfg.task_interval_s,
-                "peak_target_rps": peak_target_rps,
-                "message_kb": self.cfg.message_kb,
-                "configured_message_bytes": self.cfg.message_bytes,
-                "message_bytes": _utf8_size(self.cfg.message),
             },
         )
 

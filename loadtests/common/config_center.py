@@ -416,8 +416,8 @@ class LoadtestConfigCenter:
             password=seed_cfg.user_password,
             message=str(self.loc.get("message") or "hello"),
             app_key=self._require_str(self.rest.app_key, "rest.app_key"),
-            host=self._require_str(self.loc_env.get("host"), "locust.host"),
-            port=self._require_int(self.loc_env.get("port"), "locust.port"),
+            host=self._optional_endpoint_str("host"),
+            port=self._optional_endpoint_int("port"),
             mode=self._require_str(self.loc_env.get("mode"), "locust.mode").lower(),
             use_ssl=self._require_bool(self.loc_env.get("use_ssl"), "locust.use_ssl"),
             path=self._require_str(self.loc_env.get("path"), "locust.path"),
@@ -521,8 +521,8 @@ class LoadtestConfigCenter:
             password=_scene_str("password", seed_cfg.user_password),
             message=_scene_str("message", "hello", locust_key="message"),
             app_key=self._require_str(self.rest.app_key, "rest.app_key"),
-            host=_scene_str("host", self._require_str(self.loc_env.get("host"), "locust.host")),
-            port=_scene_int("port", self._require_int(self.loc_env.get("port"), "locust.port")),
+            host=_scene_str("host", self._optional_endpoint_str("host")),
+            port=_scene_int("port", self._optional_endpoint_int("port")),
             mode=_scene_str("mode", self._require_str(self.loc_env.get("mode"), "locust.mode")).lower(),
             use_ssl=_scene_bool("use_ssl", self._require_bool(self.loc_env.get("use_ssl"), "locust.use_ssl")),
             path=_scene_str("path", self._require_str(self.loc_env.get("path"), "locust.path")),
@@ -554,6 +554,18 @@ class LoadtestConfigCenter:
             enable_receive_metrics=_scene_bool("enable_receive_metrics", False),
             enable_ack_metrics=_scene_bool("enable_ack_metrics", False),
         )
+
+    def _optional_endpoint_str(self, key: str) -> str:
+        value = self.loc_env.get(key)
+        if _is_missing(value):
+            return ""
+        return str(value)
+
+    def _optional_endpoint_int(self, key: str) -> int:
+        value = self.loc_env.get(key)
+        if _is_missing(value):
+            return 0
+        return self._require_int(value, f"locust.{key}")
 
     def _optional_int(self, key: str, default: int) -> int:
         v = self.loc.get(key)

@@ -104,7 +104,8 @@ locust -f loadtests/longconn/locustfile_chatroom_online.py --headless \
 - `-u/-r/-t` 以 Locust 运行参数为准（命令行或 Web UI）
 - 其余聊天室参数支持“命令行扩展参数覆盖 + config 场景默认值”：
   - `room_count` / `users_per_room` / `sender_per_room` / `room_msg_rps`
-- 场景里缺省时，配置中心对行为参数有默认值，例如 `sender_per_room=1`、`room_msg_rps=18`。连接地址、AppKey 等关键字段缺失仍会报错。
+- 场景里缺省时，配置中心对行为参数有默认值，例如 `sender_per_room=1`、`room_msg_rps=18`。AppKey 等身份字段缺失仍会报错。host/port 可以只写在 `--longconn-host` / `--longconn-port` 上；配置和命令行都没有时，合并之后才报错。
+- `target_send_rps` 是当前总目标：活动发送者数 × 每个发送者的 `room_msg_rps`。阶梯变化时会按新的活动人数再报一次。`peak_target_send_rps` 是调度里的峰值，只报一次。
 - 聊天室 ID 由 `data_seed.room_id` + `room_count` 自动生成
   - 例如 `room_id=room_1`、`room_count=20` -> `room_1..room_20`
 - `ROOM_MSG_RPS` / `--room-msg-rps` 是每个活动发送者的发送间隔：`task_interval_s = 1.0 / room_msg_rps`。

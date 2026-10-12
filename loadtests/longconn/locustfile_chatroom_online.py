@@ -26,6 +26,7 @@ for p in (ROOT, ROOT / "src"):
 
 from loadtests.common.config_center import LoadtestConfigCenter
 from loadtests.common.longconn_cli import add_longconn_transport_args, resolve_longconn_transport
+from loadtests.longconn.chatroom_target import target_send_rps
 from loadtests.common.locust_runtime import (
     cli_num_users,
     env_flag,
@@ -761,7 +762,8 @@ class ChatroomOnlineUser(User):
             self._connect_exhausted = True
             self._metric_q = queue.SimpleQueue()
             self._send_seq = 0
-            self._target_send_rps_reported = True
+            self._peak_target_reported = True
+            self._reported_active_senders = -1
             self._next_send_at_mono = None
             self._send_enabled_at_mono = None
             self._custom_payload_template = None
@@ -784,7 +786,8 @@ class ChatroomOnlineUser(User):
         self._connect_exhausted = False
         self._metric_q: queue.SimpleQueue[tuple[str, float, dict, Optional[Exception]]] = queue.SimpleQueue()
         self._send_seq = 0
-        self._target_send_rps_reported = False
+        self._peak_target_reported = False
+        self._reported_active_senders: Optional[int] = None
         self._next_send_at_mono: Optional[float] = None
         self._send_enabled_at_mono: Optional[float] = None
         self._custom_payload_template = ChatroomCustomPayloadTemplate.build(
@@ -975,16 +978,41 @@ class ChatroomOnlineUser(User):
         self._fire_event("online_users", response_time=float(current_online_users), context=context)
 
     def _report_target_send_rps_once(self) -> None:
-        if self.user_idx != 1 or self._target_send_rps_reported:
+        if self.user_idx != 1:
             return
-        self._target_send_rps_reported = True
+        peak_senders = self.cfg.room_count * self.cfg.max_active_senders_per_room
+        peak = target_send_rps(peak_senders, self.cfg.room_msg_rps)
+        if not self._peak_target_reported:
+            self._peak_target_reported = True
+            self._fire_event(
+                "peak_target_send_rps",
+                response_time=peak,
+                context={
+                    "target_kind": "peak",
+                    "room_count": self.cfg.room_count,
+                    "room_msg_rps": self.cfg.room_msg_rps,
+                    "max_active_senders_per_room": self.cfg.max_active_senders_per_room,
+                    "peak_target_rps": peak,
+                    "send_schedule": self.cfg.send_schedule,
+                },
+            )
+        if not _SEND_START_EVENT.is_set():
+            return
+        active_per_room = _active_senders_per_room(self.cfg)
+        if self._reported_active_senders == active_per_room:
+            return
+        self._reported_active_senders = active_per_room
+        current = target_send_rps(self.cfg.room_count * active_per_room, self.cfg.room_msg_rps)
         self._fire_event(
             "target_send_rps",
-            response_time=self.cfg.room_count * self.cfg.room_msg_rps,
+            response_time=current,
             context={
+                "target_kind": "current",
                 "room_count": self.cfg.room_count,
                 "room_msg_rps": self.cfg.room_msg_rps,
-                "sender_per_room": self.cfg.sender_per_room,
+                "active_senders_per_room": active_per_room,
+                "current_target_rps": current,
+                "peak_target_rps": peak,
                 "send_schedule": self.cfg.send_schedule,
             },
         )
