@@ -22,6 +22,8 @@ for p in (ROOT, ROOT / "src"):
         sys.path.insert(0, sp)
 
 from loadtests.common.config_center import LoadtestConfigCenter
+from loadtests.common.longconn_cli import require_configured_endpoint
+from loadtests.longconn.chatroom_target import target_send_rps
 from loadtests.common.locust_runtime import (
     global_user_index_for_worker,
     local_worker_count,
@@ -190,6 +192,7 @@ def _load_runtime_scenario(environment) -> ChatroomRestScenarioConfig:
             raise RuntimeError("--sender-per-room 必须在 1..users-per-room 范围内")
         if room_msg_rps <= 0:
             raise RuntimeError("--room-msg-rps 必须 > 0")
+        require_configured_endpoint(lc.host, lc.port)
 
         message = msg or cr.message or lc.message
         room_ids = _build_room_ids(_SEED.room_id, room_count)
@@ -296,6 +299,7 @@ class ChatroomRestOnlineUser(User):
             self._connect_retry_cooldown_s = 0.0
             self._metric_q = queue.SimpleQueue()
             self._target_send_rps_reported = True
+            self._peak_target_reported = True
             self._next_send_at_mono = None
             self.rest_client = None
             self.user_token = ""
@@ -317,6 +321,7 @@ class ChatroomRestOnlineUser(User):
         self._connect_retry_cooldown_s = _CONNECT_RETRY_COOLDOWN_S * (0.8 + 0.4 * random.random())
         self._metric_q: queue.SimpleQueue[tuple[str, float, dict, Optional[Exception]]] = queue.SimpleQueue()
         self._target_send_rps_reported = False
+        self._peak_target_reported = False
         self._next_send_at_mono: Optional[float] = None
         self.rest_client = RestClient.from_config(_CENTER.cfg)
         self.user_token = ""
@@ -487,13 +492,33 @@ class ChatroomRestOnlineUser(User):
         if self.user_idx != 1 or self._target_send_rps_reported:
             return
         self._target_send_rps_reported = True
+        active_senders = self.cfg.room_count * self.cfg.sender_per_room
+        current = target_send_rps(active_senders, self.cfg.room_msg_rps)
         self._fire_event(
             "target_send_rps",
-            response_time=self.cfg.room_count * self.cfg.room_msg_rps,
+            response_time=current,
             context={
+                "target_kind": "current",
                 "room_count": self.cfg.room_count,
                 "room_msg_rps": self.cfg.room_msg_rps,
                 "sender_per_room": self.cfg.sender_per_room,
+                "active_senders": active_senders,
+                "current_target_rps": current,
+                "peak_target_rps": current,
+            },
+        )
+        if self._peak_target_reported:
+            return
+        self._peak_target_reported = True
+        self._fire_event(
+            "peak_target_send_rps",
+            response_time=current,
+            context={
+                "target_kind": "peak",
+                "room_count": self.cfg.room_count,
+                "sender_per_room": self.cfg.sender_per_room,
+                "room_msg_rps": self.cfg.room_msg_rps,
+                "peak_target_rps": current,
             },
         )
 

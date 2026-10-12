@@ -20,6 +20,7 @@ for p in (ROOT, ROOT / "src"):
 
 from loadtests.common.config_center import LoadtestConfigCenter
 from loadtests.common.locust_runtime import require_cli_num_users
+from loadtests.common.longconn_cli import require_configured_endpoint
 from utils.msync_client import MsyncClient
 
 
@@ -135,6 +136,7 @@ def _load_runtime_scenario(environment) -> NtpScenarioConfig:
             raise RuntimeError("--user-start-index must be >= 1")
 
         _USER_COUNTER = count(user_start_index)
+        require_configured_endpoint(lc.host, lc.port)
 
         _SCENARIO_CACHE = NtpScenarioConfig(
             user_prefix=lc.user_prefix,
