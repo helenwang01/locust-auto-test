@@ -26,17 +26,9 @@ scripts/speech/run_speech_pressure.sh 20 5 5m
 说明：
 
 - 用户数与爬升由 `-u/-r` 控制，结束时间由 `-t` 控制
-
-说明：
-
-- 默认读取 `config/config.yaml` + `config/.env`（按 `active_env` 选择环境）
+- 读取 `config/config.yaml` + `config/.env`（按 `active_env` 选择环境）
 - 请求路径：`/api/sdk/v1/{org}/{app}/speech/transcriptions`
-- 默认参数：
-  - `username=tst`
-  - `fileId=68bd8d90-3c96-11f1-9393-e527a72f81ce`
-- 可通过 `config/config.yaml -> locust` 覆盖：
-  - `speech_username`
-  - `speech_file_id`
+- `username` 和 `fileId` 来自 `locust.speech_username`、`locust.speech_file_id`，没有写死在脚本里。命令行可用 `--hot-username`、`--hot-file-id` 覆盖
 
 ## HTTP 单接口压测（语音识别）
 
@@ -50,15 +42,9 @@ locust -f loadtests/http/locustfile_speech_recognitions.py --headless -u 20 -r 5
 
 说明：
 
-- 默认读取 `config/config.yaml` + `config/.env`（按 `active_env` 选择环境）
+- 读取 `config/config.yaml` + `config/.env`（按 `active_env` 选择环境）
 - 请求路径：`/api/sdk/v1/{org}/{app}/speech/recognitions`
-- 默认参数：
-  - `username=tst`
-  - `audio_file_path=loadtests/http/assets/silence_3s.aac`
-  - `audio.format=aac`
-  - `audio.sampleRate=16000`
-  - `audio.bitsPerSample=16`
-  - `audio.channels=1`
+- 用户名、音频路径、格式、采样率、位深、声道来自 `locust.speech_recognitions_*`，不是脚本内写死的默认值。当前配置文件里是 `username=tst`、`loadtests/http/assets/silence_3s.aac`、`aac`、`16000`、`16`、`1`
 - 可通过命令行覆盖：
   - `--recognition-username`
   - `--audio-file-path`
@@ -121,11 +107,11 @@ locust -f loadtests/longconn/locustfile_chatroom_online.py --headless \
 - 场景里缺省时，配置中心对行为参数有默认值，例如 `sender_per_room=1`、`room_msg_rps=18`。连接地址、AppKey 等关键字段缺失仍会报错。
 - 聊天室 ID 由 `data_seed.room_id` + `room_count` 自动生成
   - 例如 `room_id=room_1`、`room_count=20` -> `room_1..room_20`
-- `ROOM_MSG_RPS` / `--room-msg-rps` 是每个活动发送者的发送速率。入口把发送间隔设为 `task_interval_s = 1.0 / room_msg_rps`。发送者都在发且没有被阻塞时，单房目标速率约为 `活动发送者数 × room_msg_rps`。这不是“每房总共 room_msg_rps 条/秒”，也不是实测速率。
+- `ROOM_MSG_RPS` / `--room-msg-rps` 是每个活动发送者的发送间隔：`task_interval_s = 1.0 / room_msg_rps`。
 
 分布式 K8s 压测建议：
 - `scripts/chatroom/start_chatroom_pressure.sh` 默认使用 `loadtests/longconn/locustfile_chatroom_online.py`。
-- `WORKER_PROCESSES_PER_POD` 控制每个 worker Pod 内启动多少个 Locust worker 进程。
+- `WORKER_PROCESSES_PER_POD` 控制每个 worker Pod 内启动多少个 Locust worker 进程，不设置时默认 `4`。
 - `EXPECT_WORKERS` 是 master 等待接入的 worker 进程总数；脚本按 `EXPECT_WORKERS / WORKER_PROCESSES_PER_POD` 自动选择 `worker-0..N`。
 - 压测结果放在 `record/`（该目录不入库）。
 
@@ -145,7 +131,7 @@ scripts/chatroom/start_chatroom_pressure.sh USERS SPAWN_RATE RUN_TIME ROOM_COUNT
 | `ROOM_COUNT` | 聊天室数量 |
 | `USERS_PER_ROOM` | 每个聊天室配置的在线用户数 |
 | `SENDER_PER_ROOM` | 每个聊天室中作为发送者的用户数 |
-| `ROOM_MSG_RPS` | 每个活动发送者的目标速率，单位为条/秒。单房合计见上文 |
+| `ROOM_MSG_RPS` | 每个活动发送者的发送速率，单位为条/秒 |
 | `EXPECT_WORKERS` | master 期望接入的 Locust worker 进程总数 |
 
 示例：
@@ -158,7 +144,7 @@ WORKER_PROCESSES_PER_POD=3 \
 这个示例表示：
 - 用户池容量是 `1 * 300 = 300`，`USERS=300` 与该容量一致。每秒拉起 `100` 个，运行 `20m`。
 - `1` 个聊天室，其中 `2` 个发送者。
-- 每个活动发送者目标 `5` 条/秒。两名发送者都在发且没有阻塞时，单房大约 `10` 条/秒，不是 `5` 条/秒。
+- `5` 是每个活动发送者的 `ROOM_MSG_RPS`。
 - master 等待 `18` 个 worker 进程；每个 worker Pod 起 `3` 个进程，所以会使用 `6` 个 worker Pod。
 - `USERS` 应小于等于 `ROOM_COUNT * USERS_PER_ROOM`。大于该容量时，多出来的用户不在房间矩阵里，不能把 `USERS` 直接当成在线连接数。
 

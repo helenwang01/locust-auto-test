@@ -5,7 +5,7 @@ set -euo pipefail
 # Mix A (start_mix_pressure.sh):           master-0 / worker-0 / worker-2
 # Mix B (start_mix_pressure_imqalite.sh):  worker-1 / worker-3 / worker-4
 # This script:                             worker-5, locustfile_ntp_online.py (connect+login, no send)
-# Users start at yc10000 so they do not collide with mix yc1 / yc3000 / yc4000 on the same AppKey.
+# Users start at yc1.
 
 NS="${NS:-shijiange-jmeter-qa}"
 KUBE_CONTEXT="${KUBE_CONTEXT:-tke-sdb}"
@@ -16,7 +16,7 @@ LOCUSTFILE="${LOCUSTFILE:-loadtests/longconn/locustfile_ntp_online.py}"
 LOGIN_USERS="${LOGIN_USERS:-500}"
 LOGIN_SPAWN_RATE="${LOGIN_SPAWN_RATE:-10}"
 LOGIN_RUN_TIME="${LOGIN_RUN_TIME:-30m}"
-LOGIN_USER_START_INDEX="${LOGIN_USER_START_INDEX:-10000}"
+LOGIN_USER_START_INDEX="${LOGIN_USER_START_INDEX:-1}"
 LOGIN_CSV_PREFIX="${LOGIN_CSV_PREFIX:-/tmp/logs/login_online_worker5}"
 LOGIN_LOG="${LOGIN_LOG:-/tmp/login-online-worker5.log}"
 
