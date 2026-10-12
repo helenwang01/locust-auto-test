@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TypedDict
 
 from gevent import sleep as gevent_sleep
+from gevent import spawn as gevent_spawn
 from locust import User, events, task
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,9 +22,10 @@ for p in (ROOT, ROOT / "src"):
 from loadtests.common.config_center import LoadtestConfigCenter
 from utils.msync_client import MsyncClient
 
-# 10 分钟内每 60 秒加 200 次/秒，540 秒时到 2000，最后一分钟保持。
+# 50 分钟内每 5 分钟加 200 次/秒，45 分钟时到 2000，最后 5 分钟保持。
+# 分布式启动脚本会把这一档总速率平分到每个 Locust 进程。
 DEFAULT_LOGIN_QPS_SCHEDULE = (
-    "0:200,60:400,120:600,180:800,240:1000,300:1200,360:1400,420:1600,480:1800,540:2000"
+    "0:200,300:400,600:600,900:800,1200:1000,1500:1200,1800:1400,2100:1600,2400:1800,2700:2000"
 )
 
 
@@ -95,6 +97,12 @@ _RATE_LIMIT_LOCK = threading.Lock()
 _RATE_LIMIT_NEXT_TS = 0.0
 _TEST_START_MONO = 0.0
 _ANNOUNCED_QPS: float | None = None
+_ACHIEVED_LOCK = threading.Lock()
+_SLOT_GRANTS = 0
+_REPORTER_STOP = False
+_REPORTER_GREENLET = None
+_REPORT_INTERVAL_S = 30.0
+_LAG_RATIO = 0.9
 
 
 def _fmt_user(prefix: str, idx: int, pad: int) -> str:
@@ -239,6 +247,37 @@ def _announce_qps(qps: float, elapsed_s: float) -> None:
     print(f"[login-cycle] elapsed={elapsed_s:.0f}s login_qps={qps:g}", flush=True)
 
 
+def _note_slot_granted() -> None:
+    global _SLOT_GRANTS
+    with _ACHIEVED_LOCK:
+        _SLOT_GRANTS += 1
+
+
+def _achieved_qps_reporter(schedule: tuple[tuple[float, float], ...]) -> None:
+    last_mono = time.monotonic()
+    last_grants = 0
+    while not _REPORTER_STOP:
+        gevent_sleep(_REPORT_INTERVAL_S)
+        if _REPORTER_STOP:
+            return
+        now = time.monotonic()
+        with _ACHIEVED_LOCK:
+            grants = _SLOT_GRANTS
+        window_s = now - last_mono
+        achieved = (grants - last_grants) / window_s if window_s > 0 else 0.0
+        elapsed_s = _elapsed_s()
+        qps = _qps_at(schedule, elapsed_s)
+        line = (
+            f"[login-cycle] elapsed={elapsed_s:.0f}s "
+            f"target_qps={qps:g} achieved_qps={achieved:.1f}"
+        )
+        if qps > 0 and achieved < qps * _LAG_RATIO:
+            line += " lagging=1"
+        print(line, flush=True)
+        last_mono = now
+        last_grants = grants
+
+
 def _acquire_login_slot(schedule: tuple[tuple[float, float], ...]) -> None:
     global _RATE_LIMIT_NEXT_TS
     while True:
@@ -255,6 +294,7 @@ def _acquire_login_slot(schedule: tuple[tuple[float, float], ...]) -> None:
         sleep_s = max(0.0, next_ts - now)
         if sleep_s > 0:
             gevent_sleep(sleep_s)
+        _note_slot_granted()
         return
 
 
@@ -269,8 +309,11 @@ def _next_account_index(cfg: LoginCycleConfig) -> int:
 @events.test_start.add_listener
 def _(environment, **kwargs):
     del kwargs
-    global _TEST_START_MONO
+    global _TEST_START_MONO, _SLOT_GRANTS, _REPORTER_STOP, _REPORTER_GREENLET
     _TEST_START_MONO = time.monotonic()
+    with _ACHIEVED_LOCK:
+        _SLOT_GRANTS = 0
+    _REPORTER_STOP = False
     cfg = _load_runtime_scenario(environment)
     end_index = cfg.user_start_index + cfg.account_count - 1
     schedule = ",".join(f"{offset:g}:{qps:g}" for offset, qps in cfg.qps_schedule)
@@ -281,6 +324,18 @@ def _(environment, **kwargs):
         f"app_key={cfg.app_key} schedule={schedule}",
         flush=True,
     )
+    if _REPORTER_GREENLET is not None:
+        _REPORTER_GREENLET.kill(block=False)
+    _REPORTER_GREENLET = gevent_spawn(_achieved_qps_reporter, cfg.qps_schedule)
+
+
+@events.test_stop.add_listener
+def _(environment, **kwargs):
+    del environment, kwargs
+    global _REPORTER_STOP
+    _REPORTER_STOP = True
+    if _REPORTER_GREENLET is not None:
+        _REPORTER_GREENLET.kill(block=False)
 
 
 class LoginCycleUser(User):
@@ -298,8 +353,9 @@ class LoginCycleUser(User):
         username = _fmt_user(cfg.user_prefix, user_idx, cfg.pad)
         started = time.perf_counter()
         exception: Exception | None = None
-        client = MsyncClient(_client_options(cfg))
+        client: MsyncClient | None = None
         try:
+            client = MsyncClient(_client_options(cfg))
             conn = _connect_kwargs(cfg)
             client.connect(
                 ip=conn["ip"],
@@ -317,10 +373,11 @@ class LoginCycleUser(User):
         except Exception as exc:
             exception = exc
         elapsed_ms = (time.perf_counter() - started) * 1000.0
-        try:
-            client.disconnect()
-        except Exception:
-            pass
+        if client is not None:
+            try:
+                client.disconnect()
+            except Exception:
+                pass
         events.request.fire(
             request_type="longconn",
             name="login",
