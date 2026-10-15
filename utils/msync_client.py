@@ -42,7 +42,7 @@ class MsyncClient:
     """
     Minimal msync client for single-chat load testing.
     - Transport: TCP (fixed32 length-prefix) or WebSocket (binary)
-    - Auth: PROVISION with password
+    - Auth: PROVISION with password, or with auth_token for token login
     - Chat: one-to-one, groupchat, and chatroom messages
     - Metrics: server ACK and delivery latency callbacks
     """
@@ -462,6 +462,39 @@ class MsyncClient:
         ms.payload = provision.SerializeToString()
         return ms
 
+    def _build_token_login_msg(self, username: str, token: str) -> msync_pb2.MSync:
+        if not token:
+            raise ValueError("token is required for token login")
+        provision = msync_pb2.Provision()
+        provision.os_type = getattr(self.options, "os_type", 1)
+        provision.version = getattr(self.options, "sdk_version", "python")
+        provision.network_type = msync_pb2.Provision.NETWORK_WIRE
+        provision.compress_type.append(msync_pb2.Provision.COMPRESS_NONE)
+        provision.encrypt_type.append(msync_pb2.ENCRYPT_NONE)
+        provision.device_uuid = self.device_uuid
+        provision.auth_token = token.encode("utf-8")
+        provision.resource = self.client_resource
+        provision.is_manual_login = True
+        ntp_key = getattr(self.options, "ntp_key", None)
+        if ntp_key not in (None, ""):
+            provision.ntp_key = str(ntp_key).encode("utf-8")
+        if getattr(self.options, "enable_lz4_compression", False):
+            provision.protocol_compress_type.append(msync_pb2.Provision.COMPRESS_LZ4)
+
+        jid = jid_pb2.JID()
+        jid.app_key = self.appkey
+        jid.name = username
+        jid.domain = "easemob.com"
+        jid.client_resource = self.client_resource
+
+        ms = msync_pb2.MSync()
+        ms.version = msync_pb2.MSync.MSYNC_V1
+        ms.command = msync_pb2.MSync.PROVISION
+        ms.encrypt_type.append(msync_pb2.ENCRYPT_NONE)
+        ms.guid.CopyFrom(jid)
+        ms.payload = provision.SerializeToString()
+        return ms
+
     def _apply_lz4_negotiation(self, provision: msync_pb2.Provision) -> None:
         self._lz4_encode_enabled = False
         self._lz4_decode_enabled = False
@@ -506,12 +539,24 @@ class MsyncClient:
             self._lz4_decode_enabled,
         )
 
-    def login(self, username: str, password: str, timeout: float = 10.0) -> bool:
-        self.current_username = username
+    def _clear_login_status(self) -> None:
         self.last_login_error_code = None
         self.last_login_error_name = None
         self.last_login_reason = None
+
+    def login(self, username: str, password: str, timeout: float = 10.0) -> bool:
+        self.current_username = username
+        self._clear_login_status()
         self._send_packet(self._build_login_msg(username, password))
+        return self._wait_login_result(username, timeout)
+
+    def login_with_token(self, username: str, token: str, timeout: float = 10.0) -> bool:
+        self.current_username = username
+        self._clear_login_status()
+        self._send_packet(self._build_token_login_msg(username, token))
+        return self._wait_login_result(username, timeout)
+
+    def _wait_login_result(self, username: str, timeout: float) -> bool:
         deadline = time.time() + timeout
         while time.time() < deadline:
             msg = self._recv_packet(timeout=max(0.001, deadline - time.time()))
