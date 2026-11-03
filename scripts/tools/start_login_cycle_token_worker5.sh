@@ -128,7 +128,7 @@ assert_token_file() {
   local pod="$1"
   local status
   status="$(run_exec "${pod}" "
-    if [[ -s '${TOKEN_FILE}' ]]; then
+    if [ -s '${TOKEN_FILE}' ]; then
       echo ok
     else
       echo missing
