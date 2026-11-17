@@ -26,6 +26,7 @@ for p in (ROOT, ROOT / "src"):
 from loadtests.common.config_center import LoadtestConfigCenter
 from loadtests.common.longconn_cli import require_configured_endpoint
 from loadtests.longconn.chatroom_target import target_send_rps
+from loadtests.longconn.chatroom_delivery import receive_latency_ms
 from loadtests.common.locust_runtime import (
     cli_num_users,
     env_flag,
@@ -70,6 +71,8 @@ def _(parser):
     parser.add_argument("--worker-count", type=int, default=None, help="分布式 worker 总数；K8s 多 worker 时用于稳定分配用户编号")
     parser.add_argument("--enable-receive-metrics", action="store_true", help="开启下行收包解析指标；默认关闭以减少压测机开销")
     parser.add_argument("--enable-ack-metrics", action="store_true", help="开启 send_to_ack 指标；默认关闭以减少压测机开销")
+    parser.add_argument("--enable-delivery-latency", action="store_true", help="开启采样端到端接收耗时")
+    parser.add_argument("--delivery-latency-sample-every", type=int, default=1000, help="按全局用户编号每 N 人采样一个；1 为全部用户")
 
 
 @events.init.add_listener
@@ -155,6 +158,8 @@ class ChatroomScenarioConfig:
     chatroom_ids: tuple[str, ...]
     enable_receive_metrics: bool
     enable_ack_metrics: bool
+    enable_delivery_latency: bool
+    delivery_latency_sample_every: int
 
 
 class ConnectKwargs(TypedDict):
@@ -471,6 +476,8 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
         sender_message_interval_raw = getattr(parsed, "sender_message_interval_s", 1.0)
         enable_receive_metrics = bool(getattr(parsed, "enable_receive_metrics", False))
         enable_ack_metrics = bool(getattr(parsed, "enable_ack_metrics", False))
+        enable_delivery_latency = bool(getattr(parsed, "enable_delivery_latency", False))
+        delivery_latency_sample_every = int(getattr(parsed, "delivery_latency_sample_every", 1000))
         enable_lz4_cli = bool(getattr(parsed, "enable_lz4_compression", False))
         disable_lz4_cli = bool(getattr(parsed, "disable_lz4_compression", False))
 
@@ -499,6 +506,10 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             raise RuntimeError("--chatroom-message-kb 必须 >= 0")
         if message_bytes < 0:
             raise RuntimeError("--chatroom-message-bytes 必须 >= 0")
+        if delivery_latency_sample_every < 1:
+            raise RuntimeError("--delivery-latency-sample-every 必须 >= 1")
+        if enable_delivery_latency and 0 < message_bytes < 100:
+            raise RuntimeError("开启接收耗时统计时 --chatroom-message-bytes 必须为 0 或 >= 100，以保留消息元信息")
         if sender_message_interval_s <= 0:
             raise RuntimeError("--sender-message-interval-s 必须 > 0")
         require_configured_endpoint(lc.host, lc.port)
@@ -545,6 +556,8 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             chatroom_ids=room_ids,
             enable_receive_metrics=enable_receive_metrics,
             enable_ack_metrics=enable_ack_metrics,
+            enable_delivery_latency=enable_delivery_latency,
+            delivery_latency_sample_every=delivery_latency_sample_every,
         )
         return _SCENARIO_CACHE
 
@@ -656,6 +669,18 @@ class ChatroomOnlineUser(User):
                 break
             self._fire_event(name=name, response_time=rt, context=ctx, exception=exc)
 
+    def _record_received_message(self, from_user, to_user, text, msg_id):
+        if self.cfg.enable_receive_metrics:
+            self._enqueue_metric("receive_chatroom", context={"from": from_user, "to": to_user,
+                "msg_id": msg_id, "text_len": len(text or ""), "room_id": self.room_id})
+        if self.cfg.enable_delivery_latency and self.user_idx % self.cfg.delivery_latency_sample_every == 0:
+            elapsed = receive_latency_ms(text, received_ms=int(time.time() * 1000))
+            if elapsed is None:
+                self._enqueue_metric("chatroom_delivery_latency_invalid", context={"room_id": self.room_id})
+            else:
+                self._enqueue_metric("chatroom_delivery_latency", response_time=elapsed,
+                                     context={"msg_id": msg_id, "room_id": self.room_id})
+
     def _connect(self):
         if self.client is not None and self.is_online:
             return
@@ -667,17 +692,8 @@ class ChatroomOnlineUser(User):
                 response_time=rt_ms if rt_ms is not None else 0.0,
                 context={"meta_id": meta_id, "server_id": server_id, "user": self.username, "room_id": self.room_id},
             )
-        if self.cfg.enable_receive_metrics:
-            client.on_message_received = lambda from_user, to_user, text, msg_id: self._enqueue_metric(
-                "receive_chatroom",
-                context={
-                    "from": from_user,
-                    "to": to_user,
-                    "msg_id": msg_id,
-                    "text_len": len(text or ""),
-                    "room_id": self.room_id,
-                },
-            )
+        if self.cfg.enable_receive_metrics or self.cfg.enable_delivery_latency:
+            client.on_message_received = self._record_received_message
         client.on_message_sent = lambda meta_id, target, kind: self._enqueue_metric(
             "sync_message_sent",
             context={"meta_id": meta_id, "target": target, "kind": kind, "user": self.username, "room_id": self.room_id},
@@ -754,7 +770,8 @@ class ChatroomOnlineUser(User):
                         f"code={client.last_muc_error_code}({client.last_muc_error_name}), reason={client.last_muc_reason}"
                     ),
                 )
-            client.start_receiving(lambda _msg: None, emit_metrics=self.cfg.enable_receive_metrics)
+            client.start_receiving(lambda _msg: None, emit_metrics=self.cfg.enable_receive_metrics,
+                                   emit_receive_metrics=(self.cfg.enable_receive_metrics or self.cfg.enable_delivery_latency))
             self._enqueue_metric("join_chatroom", context={"user": self.username, "room_id": self.room_id})
         except Exception as exc:
             client.disconnect()

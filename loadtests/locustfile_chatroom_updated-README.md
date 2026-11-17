@@ -132,6 +132,14 @@ scripts/chatroom/start_chatroom_updated_pressure.sh 30000 100 20m 60 500 2 5 12
 
 ## 指标口径
 
+### 采样消息接收耗时
+
+新增可选指标 `chatroom_delivery_latency`：接收端解析消息中的发送时间，在本地收到回调时计算差值（毫秒）。默认关闭，适用于任意在线人数；它是采样接收耗时，**不是全员收齐耗时，也不能证明投递完整**。多个机器必须同步时钟，负耗时和元数据无效的样本记为 `chatroom_delivery_latency_invalid`，不计入耗时分位数；正向时钟偏差无法由本指标自动识别。
+
+使用包装脚本时设置 `ENABLE_DELIVERY_LATENCY=true`，并将 `CHATROOM_MESSAGE_BYTES` 设置为至少 `100`（或设为 `0` 使用非固定字节模式），否则启动时报错。`DELIVERY_LATENCY_SAMPLE_EVERY` 默认 `1000`，按全局用户编号每 N 个用户选择一个；设置为 `1` 采集所有用户，可能产生大量事件并影响压测。该功能启用接收解析，即使未启用 `ENABLE_RECEIVE_METRICS`。原生入口需在 master 和 worker 使用 `--enable-delivery-latency --delivery-latency-sample-every 1000`。
+
+按用户固定采样会让非常小的用户规模出现零样本，此时可调小 N。消息正文中的元信息不带运行标识，因此旧消息、其他运行产生的同格式消息及重复投递可能被计入；必须控制测试环境并核对数据，当前不提供跨消息去重或完整投递确认。统计使用机器墙上时钟，测量值还包含发送前构建消息的少量时间；延迟精度取决于时钟同步与客户端处理开销。
+
 - 分布式模式下 worker 负责建连接、登录、入聊天室、发送文本消息和上报事件。
 - master 负责汇总 worker 上报的 Locust request event，并生成 UI/console/CSV 报告。
 - worker 会周期性向 master 上报本 worker 进程已入房在线数；master 汇总达到目标在线数后广播 `chatroom_send_start`，sender 收到开始信号后才发消息。
