@@ -1,0 +1,119 @@
+syntax = "proto2";
+package easemob.pb;
+
+option go_package = "github.com/easemob/easemob-im-fusion/api/proto/msgbody";
+option java_package = "com.easemob.message.pb";
+
+import "keyvalue.proto";
+import "jid.proto";
+
+message MessageBody
+{
+  message Content
+  {
+    enum Type
+    {
+      TEXT = 0;
+      IMAGE = 1;
+      VIDEO = 2;
+      LOCATION = 3;
+      VOICE = 4;
+      FILE = 5;
+      COMMAND = 6;
+      CUSTOM = 7;
+      COMBINE = 8;
+    };
+
+    enum SubType
+    {
+      SUB_COMBINE = 0;
+      SUB_GIF = 1;
+      SUB_STREAM = 10;
+    }
+
+    message Size
+    {
+      optional double width = 1;
+      optional double height = 2;
+    }
+
+    optional Type type = 1;
+    optional string text = 2;
+    optional double latitude = 3;
+    optional double longitude = 4;
+    optional string address = 5;
+    optional string displayName = 6;
+    optional string remotePath = 7;
+    optional string secretKey = 8;
+    optional int32 fileLength = 9;
+    optional string action = 10;
+    repeated KeyValue params = 11;
+    optional int32 duration = 12;
+    optional Size size = 13;
+    optional string thumbnailRemotePath = 14;
+    optional string thumbnailSecretKey = 15;
+    optional string thumbnailDisplayName = 16;
+    optional int32  thumbnailFileLength = 17;
+    optional Size   thumbnailSize = 18;
+    optional string customEvent = 19;
+    repeated KeyValue customExts = 20;
+    optional string buildingName = 21;
+    optional SubType subType = 22;
+    optional string title = 23;
+    optional string summary = 24;
+    optional int32 combineLevel = 25;
+    optional int32 imageType = 26;
+  }
+
+  message Stream {
+    enum StreamStatus {
+      STREAM_START = 0;
+      STREAM_START_COMPLETED = 1;
+      STREAM_IN_PROGRESS = 2;
+      STREAM_COMPLETED = 3;
+      STREAM_FULL = 4;
+    }
+    optional string stream_type = 1;
+    optional uint32 stream_seq = 2;
+    optional StreamStatus stream_status = 3;
+    optional uint32 stream_error = 4;
+    optional int32 stream_finish_reason = 5;
+  }
+
+  enum Type {
+    NORMAL      = 0;
+    CHAT        = 1;
+    GROUPCHAT   = 2;
+    CHATROOM    = 3;
+    READ_ACK    = 4;
+    DELIVER_ACK = 5;
+    RECALL      = 6;
+    CHANNEL_ACK = 7;
+    EDIT        = 8;
+  }
+  
+  enum EditScope {
+    BODY = 1;
+    BODY_AND_EXT = 2;
+  }
+
+  message MessageConfig{
+      optional bool allow_group_ack = 1;
+  }
+
+  optional Type    type     = 1;
+  optional JID   from     = 2;
+  optional JID   to       = 3;
+  repeated Content contents = 4;
+  repeated KeyValue ext   = 5;
+  optional uint64    ack_message_id = 6;
+  optional MessageConfig msg_config = 7;
+  optional string ack_content = 8;
+  optional bytes meta = 9;
+  optional bool update_channel = 10;
+  optional uint64    edit_message_id = 11;
+  optional EditScope edit_scope = 12;
+  optional Stream stream = 13;
+  optional int32 userinfo_update_time = 14;
+  optional int32 namecard_update_time = 15;
+}

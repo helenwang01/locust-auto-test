@@ -8,7 +8,7 @@ from loadtests.longconn.login_cycle_tokens import (
     load_token_file,
     require_account_tokens,
 )
-from pb import msync_pb2
+from pb.msync import msync_pb2
 from utils.msync_client import MsyncClient
 
 

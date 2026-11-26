@@ -1,0 +1,22 @@
+{
+  "commit": "003dc06f3a077766a094f33a3959403fed50a796",
+  "compiler": "grpcio-tools==1.76.0",
+  "files": {
+    "api/proto/body.proto": "7421b28be121a6a052abf6e984792e0ee81135aa28334a85bb07a3765b4213c5",
+    "api/proto/call_body.proto": "da6a834a0dc5ad18ddc01e98882c2b170507769133e56f20ca420e7e5cf7e99a",
+    "api/proto/gateway.proto": "f959ba1407908ea36ee0449da128b06e14304655964e80d074fe7f8b387c618f",
+    "api/proto/msgbody/jid.proto": "cad1071f27b2b509e3a170f11e4053d3c8cf10d2df249fb3f8e7f77c2670e62f",
+    "api/proto/msgbody/keyvalue.proto": "b143640bf00e36a4b753fb1301e1ebadca18ee9510f9144016d57ee686865c69",
+    "api/proto/msgbody/messagebody.proto": "1569c730eb60890acb97d7809083a31151936673bdf4c7a8037f0e468d2d6add",
+    "api/proto/msgbody/meta.proto": "2ca14db87d5c1c1b4ed73703db131445dabe72c636f95babf98f04f6cbfe931c",
+    "api/proto/msgbody/mucbody.proto": "49ffc23e392babd86ad8ebb8773ac261689ad575019eca0d0a613688d907c51b",
+    "api/proto/offline.proto": "85817e81ef0c5179274bf48c6baa0b4cc6813fa937d7d7c3ee68470db75bf3c2",
+    "api/proto/push_event.proto": "ccab6ac0fe1923072180e477b76ac366009d5d25536eab315a591cc9728c7fd9",
+    "api/proto/raft.proto": "b12e1e49b8741333cca678d3737dd0a42ccc39953aba309dc7c9e5bed7b1dcf9",
+    "api/proto/roaming.proto": "a56c7f66bb6ed214e6de7f8e42c8868989590c42a7067c906cd491d81baf881d",
+    "api/proto/route.proto": "58d7d75fc70bed839f77a14d4f16fd9a6cbe803eda6e50a6806cd0e3583b1cbe",
+    "api/proto/storage.proto": "f8ac61d40700eeb1e96672c05929f9706fc6d6f07b4f06bc738ceb26b300790a"
+  },
+  "protocol_worktree_modified": false,
+  "repository": "github.com/easemob/easemob-im-fusion"
+}

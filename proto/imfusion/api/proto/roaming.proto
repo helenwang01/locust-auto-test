@@ -1,0 +1,50 @@
+syntax = "proto3";
+package easemob.imfusion.gateway.v1;
+option go_package = "github.com/easemob/easemob-im-fusion/api/proto/gen/go/gateway/v1;gatewayv1";
+
+// HTTP business schemas only. These messages do not register gRPC/WS services.
+// IDs and sequence positions use strings to preserve decimal precision.
+message RoamingFetchInput {
+ string org = 1;
+ string app = 2;
+ string conversation_id = 3;
+ optional string user = 4;
+ optional string seq = 5;
+ optional string min_seq = 6;
+ optional string max_seq = 7;
+ repeated string namespaces = 8;
+ string sort = 9;
+ uint32 limit = 10;
+}
+message RoamingContent { string encoding = 1; string payload = 2; }
+message RoamingItem {
+ string message_id = 1;
+ string seq = 2;
+ optional string namespace = 3;
+ int64 timestamp = 4;
+ bool recalled = 5;
+ bool deleted_for_user = 6;
+ RoamingContent body = 7;
+}
+message RoamingPagination { string seq = 1; string min_seq = 2; string max_seq = 3; bool is_finished = 4; }
+message RoamingPage {
+ string conversation_id = 1;
+ string conversation_type = 2;
+ string view = 3;
+ optional string user = 4;
+ repeated RoamingItem list = 5;
+ RoamingPagination pagination = 6;
+}
+message RoamingDeleteBatchInput { optional string user = 1; repeated string message_ids = 2; }
+message RoamingDeleteThroughInput { optional string user = 1; string delete_through_seq = 2; }
+message RoamingDeleteThroughResult { string conversation_id = 1; string user = 2; string delete_through_seq = 3; bool deleted = 4; }
+message RoamingError { int32 code = 1; string message = 2; }
+message RoamingResponseMeta { int64 timestamp = 1; string request_id = 2; }
+message RoamingDeleteOneResult { string message_id = 1; optional string user = 2; bool deleted = 3; }
+message RoamingDeleteFailedItem { string message_id = 1; RoamingError error = 2; }
+message RoamingDeleteSummary { uint32 total_count = 1; uint32 success_count = 2; uint32 failed_count = 3; }
+message RoamingDeleteBatchResult {
+ repeated RoamingDeleteOneResult success = 1;
+ repeated RoamingDeleteFailedItem failed = 2;
+ RoamingDeleteSummary summary = 3;
+}

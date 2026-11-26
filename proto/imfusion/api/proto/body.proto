@@ -1,0 +1,96 @@
+syntax = "proto3";
+
+// Second-layer body contract for the signalling channel.
+// Spec: .kiro/specs/connection-route/detailed-design/11-protobuf.md §2
+//
+// This file has NO imports of gateway.proto, route.proto or raft.proto, and none of them import
+// it. That is the point of keeping it separate rather than a matter of tidiness: the first layer
+// carries a body as `bytes` (MessagePush.body, BusinessRequest.body) and the delivery layer carries
+// a frame as `bytes` (DeliverPushRequest.frame), so neither has any reference to a body type. The
+// layer boundary is therefore a verifiable fact rather than a documented convention, and it should
+// be asserted in CI — otherwise the second layer quietly creeps back into the first.
+//
+// THE FAMILY INVARIANT
+//
+// Every message in this file SHALL begin with `BodyType type = 1`, and every wire field named `body`
+// anywhere in this repository SHALL carry one of them. There is no second shape and no exception.
+//
+// That is what makes BodyBase usable as a probe: a receiver unmarshals the bytes as BodyBase,
+// inspects type, then unmarshals the SAME bytes as the concrete message. Dispatch mirrors the first
+// layer exactly (gateway.proto BaseMessage), which is the point -- one dispatch discipline for both
+// layers rather than two.
+//
+// The invariant is load-bearing, not stylistic. Drop `type = 1` from one message and BodyBase still
+// decodes it, because protobuf keeps a field whose wire type does not match as an unknown field; the
+// probe simply reports UNSPECIFIED. So the failure is silent at the exact point that was supposed to
+// detect it. capability.PeekBodyType therefore treats UNSPECIFIED as an error, and
+// TestBodyBaseDecodesFromEveryConcreteBody asserts the invariant holds for every message here.
+//
+// Not to be confused with api/proto/msgbody/*.proto: that is proto2, package easemob.pb, and
+// mirrors bodies already stored by msync. Only plugin/msgbody reads it. There is no dependency
+// between the two and no compatibility claim.
+package easemob.imfusion.body.v1;
+
+option go_package = "github.com/easemob/easemob-im-fusion/api/proto/gen/go/body/v1;bodyv1";
+
+import "google/protobuf/any.proto";
+
+// BodyType discriminates the concrete body message.
+//
+// The target is a SIGNALLING CHANNEL, not IM, so the model only covers signal / text / custom. IM
+// rich media (image, audio, video, file, location, combine, streaming) and IM message operations
+// (recall, edit, read receipts) are intentionally out of scope.
+//
+// Extending to IM is appending a value here plus a message that starts with BodyType type = 1.
+// No envelope changes, because no envelope references these types.
+enum BodyType {
+  BODY_TYPE_UNSPECIFIED = 0;
+  BODY_TYPE_SIGNAL = 1;  // primary use: call / business signalling
+  BODY_TYPE_TEXT = 2;    // minimal generic text (notices, prompts)
+  BODY_TYPE_CUSTOM = 3;  // business-defined event
+  // Extending to IM: append IMAGE / AUDIO / VIDEO / FILE / LOCATION / COMBINE here.
+}
+
+// BodyBase is the discriminator probe for the second layer.
+//
+// It exists solely to be unmarshalled first, exactly as gateway.v1.BaseMessage is for the first
+// layer, and is never sent on its own.
+//
+// Not named PushBodyBase: a body also travels upstream (BusinessRequest.payload), so a name that mentions
+// only the push direction would describe half its use (11-protobuf.md §0.3.1 rule 1).
+message BodyBase {
+  BodyType type = 1;
+}
+
+// SignalBody is the primary content form: it carries call control signalling over the IM long
+// connection, so no separate WebSocket is needed.
+//
+// Time sensitivity is NOT here: use gateway.v1.GatewayHeader.delivery.expires_at_ms so a
+// connection node can enforce expiry without parsing the body, which is a hard requirement for
+// ringing-style signals.
+//
+// Structured arguments go in payload as a business-defined message rather than an open key-value
+// map. A variant-typed map is a schema escape hatch: it moves field names and types out of the
+// contract and into strings, so neither side can be checked at build time and every consumer
+// re-implements the same coercion. Signalling actions have a known argument set per action, which
+// is exactly what a message expresses.
+message SignalBody {
+  BodyType type = 1;    // BODY_TYPE_SIGNAL
+  string category = 2;  // signalling domain, e.g. "call"; keeps action namespaces separate
+  string action = 3;    // e.g. INVITED / CALL_ENDED / HEARTBEAT / CUSTOM
+  string call_id = 4;   // business correlation key; idempotency and state machines hang off it
+  google.protobuf.Any payload = 5;  // structured arguments, unknown type_url ignorable
+}
+
+// TextBody is a minimal generic text form for notices and prompts.
+message TextBody {
+  BodyType type = 1;  // BODY_TYPE_TEXT
+  string content = 2;
+}
+
+// CustomBody is a business-defined event.
+message CustomBody {
+  BodyType type = 1;  // BODY_TYPE_CUSTOM
+  string event = 2;
+  google.protobuf.Any payload = 3;  // business-defined arguments
+}

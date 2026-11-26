@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 
-from pb import jid_pb2, msync_pb2
+from pb.msync import jid_pb2, msync_pb2
 from utils.msync_client import MsyncClient
 
 

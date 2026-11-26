@@ -11,7 +11,7 @@ from pathlib import Path
 
 # NOTE: pb imports: try relative (package mode) then top-level (script mode)
 try:  # package-style
-    from ...pb import jid_pb2, keyvalue_pb2, messagebody_pb2, msync_pb2, mucbody_pb2  # type: ignore
+    from ...pb.msync import jid_pb2, keyvalue_pb2, messagebody_pb2, msync_pb2, mucbody_pb2  # type: ignore
 except Exception:
     try:  # repo-root script-style (ensure src/ on path)
         import sys
@@ -20,7 +20,7 @@ except Exception:
             sp = str(p)
             if sp not in sys.path:
                 sys.path.insert(0, sp)
-        from pb import jid_pb2, keyvalue_pb2, messagebody_pb2, msync_pb2, mucbody_pb2  # type: ignore
+        from pb.msync import jid_pb2, keyvalue_pb2, messagebody_pb2, msync_pb2, mucbody_pb2  # type: ignore
     except Exception as _e:
         raise
 
@@ -75,6 +75,9 @@ class MsyncClient:
         self.on_delivery: Optional[Callable[[int, str, str, float], None]] = None
         # on_message_received(from_user: str, to_user: str, text: str, meta_id: int)
         self.on_message_received: Optional[Callable[[str, str, str, int], None]] = None
+        # on_content_received(from_user, to_user, content_info, meta_id)
+        # content_info is utils.media_message.MediaContentInfo
+        self.on_content_received: Optional[Callable[[str, str, object, int], None]] = None
         # on_message_sent(meta_id: int, target: str, kind: str)
         self.on_message_sent: Optional[Callable[[int, str, str], None]] = None
         # on_sync_ql_sent(queue: str, key: int)
@@ -336,16 +339,19 @@ class MsyncClient:
         return decoded
 
     def _send_sync_ul(self, queue_jid: jid_pb2.JID, key: int = 0):
-        sync_ul = msync_pb2.CommSyncUL()
-        if key != 0:
-            sync_ul.key = key
-        sync_ul.queue.CopyFrom(queue_jid)
+        from easemob_sdk import native_protocol
+
+        queue = native_protocol.Jid(
+            app_key=queue_jid.app_key, name=queue_jid.name,
+            domain=queue_jid.domain, client_resource=queue_jid.client_resource,
+        )
+        payload = native_protocol.encode_sync_up(queue=queue, key=key if key != 0 else None)
 
         ms = msync_pb2.MSync()
         ms.version = msync_pb2.MSync.MSYNC_V1
         ms.command = msync_pb2.MSync.SYNC
         ms.guid.CopyFrom(self._current_jid())
-        ms.payload = sync_ul.SerializeToString()
+        ms.payload = payload
         self._send_packet(ms)
         if self.on_sync_ql_sent:
             try:
@@ -361,13 +367,13 @@ class MsyncClient:
                 pass
 
     def _build_ping_msg(self) -> msync_pb2.MSync:
-        unread_ul = msync_pb2.CommUnreadUL()
+        from easemob_sdk import native_protocol
 
         ms = msync_pb2.MSync()
         ms.version = msync_pb2.MSync.MSYNC_V1
         ms.command = msync_pb2.MSync.UNREAD
         ms.guid.CopyFrom(self._current_jid())
-        ms.payload = unread_ul.SerializeToString()
+        ms.payload = native_protocol.encode_unread()
         return ms
 
     def send_ping(self) -> bool:
@@ -377,23 +383,24 @@ class MsyncClient:
         return True
 
     def _handle_unread_dl(self, payload: bytes) -> None:
-        unread = msync_pb2.CommUnreadDL()
-        unread.ParseFromString(payload)
+        from easemob_sdk import native_protocol
+
+        unread = native_protocol.decode_unread(payload)
 
         try:
-            if unread.HasField("status") and unread.status.error_code != msync_pb2.Status.OK:
+            if unread.status is not None and unread.status.error_code != msync_pb2.Status.OK:
                 self.logger.warning("UNREAD returned non-OK status=%s", unread.status.error_code)
                 return
         except Exception:
             pass
 
-        for meta_queue in unread.unread:
+        for meta_queue in unread.entries:
             try:
-                if meta_queue.n > 0 and meta_queue.HasField("queue"):
+                if meta_queue.count > 0:
                     self.logger.debug(
                         "Triggering sync from UNREAD queue=%s unread=%s",
                         getattr(meta_queue.queue, "name", ""),
-                        meta_queue.n,
+                        meta_queue.count,
                     )
                     self._send_sync_ul(meta_queue.queue, 0)
             except Exception:
@@ -465,16 +472,23 @@ class MsyncClient:
     def _build_token_login_msg(self, username: str, token: str) -> msync_pb2.MSync:
         if not token:
             raise ValueError("token is required for token login")
-        provision = msync_pb2.Provision()
-        provision.os_type = getattr(self.options, "os_type", 1)
-        provision.version = getattr(self.options, "sdk_version", "python")
+        from easemob_sdk import native_protocol
+
+        payload = native_protocol.encode_provision_request(
+            app_id=None,
+            auth_token=token.encode("utf-8"),
+            device_uuid=self.device_uuid,
+            resource=self.client_resource,
+            manual_login=True,
+            compress_types=(),
+            os_type=getattr(self.options, "os_type", 1),
+            version=getattr(self.options, "sdk_version", "python"),
+        )
+        # Preserve legacy fields not exposed by the native provision encoder.
+        provision = msync_pb2.Provision.FromString(payload)
         provision.network_type = msync_pb2.Provision.NETWORK_WIRE
         provision.compress_type.append(msync_pb2.Provision.COMPRESS_NONE)
         provision.encrypt_type.append(msync_pb2.ENCRYPT_NONE)
-        provision.device_uuid = self.device_uuid
-        provision.auth_token = token.encode("utf-8")
-        provision.resource = self.client_resource
-        provision.is_manual_login = True
         ntp_key = getattr(self.options, "ntp_key", None)
         if ntp_key not in (None, ""):
             provision.ntp_key = str(ntp_key).encode("utf-8")
@@ -495,7 +509,7 @@ class MsyncClient:
         ms.payload = provision.SerializeToString()
         return ms
 
-    def _apply_lz4_negotiation(self, provision: msync_pb2.Provision) -> None:
+    def _apply_lz4_negotiation(self, provision) -> None:
         self._lz4_encode_enabled = False
         self._lz4_decode_enabled = False
         self._lz4_negotiated = False
@@ -503,7 +517,7 @@ class MsyncClient:
         self._lz4_decoder.reset()
 
         option_enabled = bool(getattr(self.options, "enable_lz4_compression", False))
-        types = list(getattr(provision, "protocol_compress_type", []))
+        types = list(provision.compress_types)
         selected_type = types[0] if types else None
         has_lz4 = selected_type == msync_pb2.Provision.COMPRESS_LZ4
         if not option_enabled or not has_lz4:
@@ -514,11 +528,7 @@ class MsyncClient:
             )
             return
 
-        direction = (
-            provision.protocol_compress_direction
-            if provision.HasField("protocol_compress_direction")
-            else msync_pb2.Provision.ONLY_DOWN
-        )
+        direction = provision.compress_direction if provision.compress_direction is not None else msync_pb2.Provision.ONLY_DOWN
 
         if direction == msync_pb2.Provision.ONLY_UP:
             self._lz4_encode_enabled = True
@@ -545,10 +555,10 @@ class MsyncClient:
         self.last_login_reason = None
 
     def login(self, username: str, password: str, timeout: float = 10.0) -> bool:
-        self.current_username = username
-        self._clear_login_status()
-        self._send_packet(self._build_login_msg(username, password))
-        return self._wait_login_result(username, timeout)
+        from apis.token_api import get_token
+
+        token = get_token(username, password)
+        return self.login_with_token(username, token, timeout=timeout)
 
     def login_with_token(self, username: str, token: str, timeout: float = 10.0) -> bool:
         self.current_username = username
@@ -557,6 +567,8 @@ class MsyncClient:
         return self._wait_login_result(username, timeout)
 
     def _wait_login_result(self, username: str, timeout: float) -> bool:
+        from easemob_sdk import native_protocol
+
         deadline = time.time() + timeout
         while time.time() < deadline:
             msg = self._recv_packet(timeout=max(0.001, deadline - time.time()))
@@ -565,10 +577,9 @@ class MsyncClient:
             if msg.command != msync_pb2.MSync.PROVISION:
                 continue
 
-            provision = msync_pb2.Provision()
-            provision.ParseFromString(msg.payload)
-            code = int(getattr(provision.status, "error_code", 1))
-            reason = str(getattr(provision.status, "reason", "") or "")
+            provision = native_protocol.decode_provision(msg.payload)
+            code = int(provision.status.error_code) if provision.status is not None else 0
+            reason = str(provision.status.reason or "") if provision.status is not None else ""
             try:
                 code_name = msync_pb2.Status.ErrorCode.Name(code)
             except Exception:
@@ -585,7 +596,7 @@ class MsyncClient:
                     self._syncing_notice_queues.clear()
                 self.last_login_ntp_key = (
                     provision.ntp_key.decode("utf-8", errors="ignore")
-                    if provision.HasField("ntp_key")
+                    if provision.ntp_key
                     else None
                 )
                 self._apply_lz4_negotiation(provision)
@@ -921,6 +932,322 @@ class MsyncClient:
         self._emit_message_sent(msg_id, room_id, "chatroom_custom")
         return msg_id
 
+    # --------------- media (IMAGE / VOICE) ---------------
+    @staticmethod
+    def _fill_image_content(
+        ct,
+        *,
+        remote_path: str,
+        secret_key: str,
+        file_length: int,
+        display_name: str = "",
+        width: int = 0,
+        height: int = 0,
+        thumbnail_remote_path: str = "",
+        thumbnail_secret_key: str = "",
+        thumbnail_display_name: str = "",
+        thumbnail_file_length: int = 0,
+        thumbnail_width: int = 0,
+        thumbnail_height: int = 0,
+    ) -> None:
+        ct.type = messagebody_pb2.MessageBody.Content.Type.IMAGE
+        ct.remotePath = str(remote_path or "")
+        ct.secretKey = str(secret_key or "")
+        ct.fileLength = int(file_length or 0)
+        if display_name:
+            ct.displayName = str(display_name)
+        if width > 0 or height > 0:
+            ct.size.width = int(width or 0)
+            ct.size.height = int(height or 0)
+        thumb_path = thumbnail_remote_path or remote_path
+        thumb_secret = thumbnail_secret_key or secret_key
+        if thumb_path:
+            ct.thumbnailRemotePath = str(thumb_path)
+        if thumb_secret:
+            ct.thumbnailSecretKey = str(thumb_secret)
+        if thumbnail_display_name or display_name:
+            ct.thumbnailDisplayName = str(thumbnail_display_name or display_name)
+        if thumbnail_file_length or file_length:
+            ct.thumbnailFileLength = int(thumbnail_file_length or file_length or 0)
+        tw = thumbnail_width or width
+        th = thumbnail_height or height
+        if tw > 0 or th > 0:
+            ct.thumbnailSize.width = int(tw or 0)
+            ct.thumbnailSize.height = int(th or 0)
+
+    @staticmethod
+    def _fill_voice_content(
+        ct,
+        *,
+        remote_path: str,
+        secret_key: str,
+        file_length: int,
+        display_name: str = "",
+        duration: int = 0,
+    ) -> None:
+        ct.type = messagebody_pb2.MessageBody.Content.Type.VOICE
+        ct.remotePath = str(remote_path or "")
+        ct.secretKey = str(secret_key or "")
+        ct.fileLength = int(file_length or 0)
+        if display_name:
+            ct.displayName = str(display_name)
+        if duration:
+            ct.duration = int(duration)
+
+    def _send_body_meta(
+        self,
+        *,
+        body: messagebody_pb2.MessageBody,
+        to_jid: jid_pb2.JID,
+        kind: str,
+        target: str,
+        single_chat: bool = False,
+    ) -> int:
+        if not self.is_logged_in:
+            raise RuntimeError("not logged in")
+        msg_id = int(time.time() * 1000)
+
+        if single_chat:
+            j_from = jid_pb2.JID()
+            j_from.app_key = self.appkey
+            j_from.name = self.current_username
+            j_from.domain = "easemob.com"
+            j_from.client_resource = self.client_resource
+        else:
+            j_from = self._chat_from_jid()
+        getattr(body, "from").CopyFrom(j_from)
+        body.to.CopyFrom(to_jid)
+
+        meta = msync_pb2.Meta()
+        meta.id = msg_id
+        meta.timestamp = msg_id
+        meta.ns = msync_pb2.Meta.NameSpace.CHAT
+        if not single_chat:
+            getattr(meta, "from").CopyFrom(j_from)
+        meta.to.CopyFrom(to_jid)
+        meta.payload = body.SerializeToString()
+
+        ul = msync_pb2.CommSyncUL()
+        ul.meta.CopyFrom(meta)
+
+        ms = msync_pb2.MSync()
+        ms.version = msync_pb2.MSync.MSYNC_V1
+        ms.command = msync_pb2.MSync.SYNC
+        if single_chat:
+            ms.guid.CopyFrom(j_from)
+        else:
+            ms.guid.CopyFrom(self._current_jid())
+        ms.payload = ul.SerializeToString()
+
+        self._pending[msg_id] = time.time() * 1000.0
+        self._send_packet(ms)
+        self._emit_message_sent(msg_id, target, kind)
+        return msg_id
+
+    def send_image_message(
+        self,
+        to_username: str,
+        *,
+        remote_path: str,
+        secret_key: str,
+        file_length: int,
+        display_name: str = "",
+        width: int = 0,
+        height: int = 0,
+        thumbnail_remote_path: str = "",
+        thumbnail_secret_key: str = "",
+        thumbnail_display_name: str = "",
+        thumbnail_file_length: int = 0,
+        thumbnail_width: int = 0,
+        thumbnail_height: int = 0,
+    ) -> int:
+        body = messagebody_pb2.MessageBody()
+        body.type = messagebody_pb2.MessageBody.Type.CHAT
+        j_to = jid_pb2.JID()
+        j_to.app_key = self.appkey
+        j_to.name = to_username
+        j_to.domain = "easemob.com"
+        ct = body.contents.add()
+        self._fill_image_content(
+            ct,
+            remote_path=remote_path,
+            secret_key=secret_key,
+            file_length=file_length,
+            display_name=display_name,
+            width=width,
+            height=height,
+            thumbnail_remote_path=thumbnail_remote_path,
+            thumbnail_secret_key=thumbnail_secret_key,
+            thumbnail_display_name=thumbnail_display_name,
+            thumbnail_file_length=thumbnail_file_length,
+            thumbnail_width=thumbnail_width,
+            thumbnail_height=thumbnail_height,
+        )
+        return self._send_body_meta(
+            body=body, to_jid=j_to, kind="chat_image", target=to_username, single_chat=True
+        )
+
+    def send_voice_message(
+        self,
+        to_username: str,
+        *,
+        remote_path: str,
+        secret_key: str,
+        file_length: int,
+        display_name: str = "",
+        duration: int = 0,
+    ) -> int:
+        body = messagebody_pb2.MessageBody()
+        body.type = messagebody_pb2.MessageBody.Type.CHAT
+        j_to = jid_pb2.JID()
+        j_to.app_key = self.appkey
+        j_to.name = to_username
+        j_to.domain = "easemob.com"
+        ct = body.contents.add()
+        self._fill_voice_content(
+            ct,
+            remote_path=remote_path,
+            secret_key=secret_key,
+            file_length=file_length,
+            display_name=display_name,
+            duration=duration,
+        )
+        return self._send_body_meta(
+            body=body, to_jid=j_to, kind="chat_voice", target=to_username, single_chat=True
+        )
+
+    def send_group_image_message(
+        self,
+        group_id: str,
+        *,
+        remote_path: str,
+        secret_key: str,
+        file_length: int,
+        display_name: str = "",
+        width: int = 0,
+        height: int = 0,
+        thumbnail_remote_path: str = "",
+        thumbnail_secret_key: str = "",
+        thumbnail_display_name: str = "",
+        thumbnail_file_length: int = 0,
+        thumbnail_width: int = 0,
+        thumbnail_height: int = 0,
+    ) -> int:
+        group_jid = self._group_jid(group_id)
+        body = messagebody_pb2.MessageBody()
+        body.type = messagebody_pb2.MessageBody.Type.GROUPCHAT
+        ct = body.contents.add()
+        self._fill_image_content(
+            ct,
+            remote_path=remote_path,
+            secret_key=secret_key,
+            file_length=file_length,
+            display_name=display_name,
+            width=width,
+            height=height,
+            thumbnail_remote_path=thumbnail_remote_path,
+            thumbnail_secret_key=thumbnail_secret_key,
+            thumbnail_display_name=thumbnail_display_name,
+            thumbnail_file_length=thumbnail_file_length,
+            thumbnail_width=thumbnail_width,
+            thumbnail_height=thumbnail_height,
+        )
+        return self._send_body_meta(
+            body=body, to_jid=group_jid, kind="groupchat_image", target=group_id
+        )
+
+    def send_group_voice_message(
+        self,
+        group_id: str,
+        *,
+        remote_path: str,
+        secret_key: str,
+        file_length: int,
+        display_name: str = "",
+        duration: int = 0,
+    ) -> int:
+        group_jid = self._group_jid(group_id)
+        body = messagebody_pb2.MessageBody()
+        body.type = messagebody_pb2.MessageBody.Type.GROUPCHAT
+        ct = body.contents.add()
+        self._fill_voice_content(
+            ct,
+            remote_path=remote_path,
+            secret_key=secret_key,
+            file_length=file_length,
+            display_name=display_name,
+            duration=duration,
+        )
+        return self._send_body_meta(
+            body=body, to_jid=group_jid, kind="groupchat_voice", target=group_id
+        )
+
+    def send_chatroom_image_message(
+        self,
+        room_id: str,
+        *,
+        remote_path: str,
+        secret_key: str,
+        file_length: int,
+        display_name: str = "",
+        width: int = 0,
+        height: int = 0,
+        thumbnail_remote_path: str = "",
+        thumbnail_secret_key: str = "",
+        thumbnail_display_name: str = "",
+        thumbnail_file_length: int = 0,
+        thumbnail_width: int = 0,
+        thumbnail_height: int = 0,
+    ) -> int:
+        room_jid = self._chatroom_jid(room_id)
+        body = messagebody_pb2.MessageBody()
+        body.type = messagebody_pb2.MessageBody.Type.CHATROOM
+        ct = body.contents.add()
+        self._fill_image_content(
+            ct,
+            remote_path=remote_path,
+            secret_key=secret_key,
+            file_length=file_length,
+            display_name=display_name,
+            width=width,
+            height=height,
+            thumbnail_remote_path=thumbnail_remote_path,
+            thumbnail_secret_key=thumbnail_secret_key,
+            thumbnail_display_name=thumbnail_display_name,
+            thumbnail_file_length=thumbnail_file_length,
+            thumbnail_width=thumbnail_width,
+            thumbnail_height=thumbnail_height,
+        )
+        return self._send_body_meta(
+            body=body, to_jid=room_jid, kind="chatroom_image", target=room_id
+        )
+
+    def send_chatroom_voice_message(
+        self,
+        room_id: str,
+        *,
+        remote_path: str,
+        secret_key: str,
+        file_length: int,
+        display_name: str = "",
+        duration: int = 0,
+    ) -> int:
+        room_jid = self._chatroom_jid(room_id)
+        body = messagebody_pb2.MessageBody()
+        body.type = messagebody_pb2.MessageBody.Type.CHATROOM
+        ct = body.contents.add()
+        self._fill_voice_content(
+            ct,
+            remote_path=remote_path,
+            secret_key=secret_key,
+            file_length=file_length,
+            display_name=display_name,
+            duration=duration,
+        )
+        return self._send_body_meta(
+            body=body, to_jid=room_jid, kind="chatroom_voice", target=room_id
+        )
+
     # --------------- receive loop ---------------
     def start_receiving(
         self,
@@ -1151,17 +1478,31 @@ class MsyncClient:
                 from_user = getattr(body, "from").name if hasattr(body, "from") else ""
                 to_user = body.to.name if hasattr(body, "to") else ""
                 text = ""
+                content_info = None
                 try:
                     if body.contents:
                         c0 = body.contents[0]
                         if hasattr(c0, "text") and c0.HasField("text"):
                             text = c0.text
+                        try:
+                            from utils.media_message import content_info_from_proto
+
+                            content_info = content_info_from_proto(c0)
+                            if content_info and content_info.text:
+                                text = content_info.text
+                        except Exception:
+                            content_info = None
                 except Exception:
                     pass
-                # message received callback
+                # message received callback (text-compatible)
                 if self.on_message_received:
                     try:
                         self.on_message_received(from_user, to_user, text, int(m.id))
+                    except Exception:
+                        pass
+                if self.on_content_received and content_info is not None:
+                    try:
+                        self.on_content_received(from_user, to_user, content_info, int(m.id))
                     except Exception:
                         pass
                 # delivery latency metric

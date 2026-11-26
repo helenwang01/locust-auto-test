@@ -34,6 +34,17 @@ from loadtests.common.locust_runtime import (
     local_worker_count,
     local_worker_index,
 )
+from utils.media_message import (
+    AUDIO_SUFFIXES,
+    IMAGE_SUFFIXES,
+    MediaFilePool,
+    default_authorization,
+    download_received_media,
+    normalize_message_type,
+    resolve_media_dir,
+    scene_media_block,
+    upload_then_send,
+)
 from utils.msync_client import MsyncClient
 
 
@@ -66,10 +77,12 @@ def _(parser):
     )
     parser.add_argument(
         "--chatroom-message-type",
-        choices=("text", "custom"),
+        choices=("text", "custom", "image", "audio"),
         default="custom",
-        help="聊天室消息类型：text=文本消息，custom=自定义消息；默认 custom 保持历史行为",
+        help="聊天室消息类型：text|custom|image|audio；默认 custom 保持历史行为",
     )
+    parser.add_argument("--media-image-dir", type=str, default="", help="图片目录（message_type=image）")
+    parser.add_argument("--media-audio-dir", type=str, default="", help="音频目录（message_type=audio）")
     parser.add_argument(
         "--chatroom-strict-join-response",
         action="store_true",
@@ -159,6 +172,8 @@ class ChatroomScenarioConfig:
     message_bytes: int
     message_pattern: str
     message_type: str
+    media_image_dir: str
+    media_audio_dir: str
     send_schedule: tuple[tuple[float, int], ...]
     max_active_senders_per_room: int
     app_key: str
@@ -177,6 +192,34 @@ class ChatroomScenarioConfig:
     enable_receive_metrics: bool
     enable_ack_metrics: bool
     strict_join_response: bool
+
+
+_MEDIA_POOL: MediaFilePool | None = None
+_MEDIA_POOL_KEY: tuple[str, str] | None = None
+_MEDIA_POOL_LOCK = threading.Lock()
+
+
+def _get_media_pool(cfg: ChatroomScenarioConfig) -> MediaFilePool:
+    global _MEDIA_POOL, _MEDIA_POOL_KEY
+    if cfg.message_type == "image":
+        key = ("image", cfg.media_image_dir)
+        if not cfg.media_image_dir:
+            raise RuntimeError("message_type=image 需要 --media-image-dir 或 scene media.image_dir")
+        with _MEDIA_POOL_LOCK:
+            if _MEDIA_POOL is None or _MEDIA_POOL_KEY != key:
+                _MEDIA_POOL = MediaFilePool(cfg.media_image_dir, IMAGE_SUFFIXES, kind="image")
+                _MEDIA_POOL_KEY = key
+            return _MEDIA_POOL
+    if cfg.message_type == "audio":
+        key = ("audio", cfg.media_audio_dir)
+        if not cfg.media_audio_dir:
+            raise RuntimeError("message_type=audio 需要 --media-audio-dir 或 scene media.audio_dir")
+        with _MEDIA_POOL_LOCK:
+            if _MEDIA_POOL is None or _MEDIA_POOL_KEY != key:
+                _MEDIA_POOL = MediaFilePool(cfg.media_audio_dir, AUDIO_SUFFIXES, kind="audio")
+                _MEDIA_POOL_KEY = key
+            return _MEDIA_POOL
+    raise RuntimeError(f"no media pool for message_type={cfg.message_type}")
 
 
 @dataclass(frozen=True)
@@ -605,6 +648,17 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
         strict_join_response = bool(getattr(parsed, "chatroom_strict_join_response", False))
         enable_lz4_cli = bool(getattr(parsed, "enable_lz4_compression", False))
         disable_lz4_cli = bool(getattr(parsed, "disable_lz4_compression", False))
+        scene_media = scene_media_block(_CENTER.loc)
+        media_image_dir = resolve_media_dir(
+            cli_value=getattr(parsed, "media_image_dir", ""),
+            scene_media=scene_media,
+            key="image_dir",
+        )
+        media_audio_dir = resolve_media_dir(
+            cli_value=getattr(parsed, "media_audio_dir", ""),
+            scene_media=scene_media,
+            key="audio_dir",
+        )
 
         def _is_blank(v: object) -> bool:
             return v is None or (isinstance(v, str) and v.strip() == "")
@@ -634,8 +688,11 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             raise RuntimeError("--chatroom-message-bytes 必须 >= 0")
         if message_pattern_raw not in ("formal", "repeat", "random"):
             raise RuntimeError("--chatroom-message-pattern 必须是 formal、repeat 或 random")
-        if message_type_raw not in ("text", "custom"):
-            raise RuntimeError("--chatroom-message-type 必须是 text 或 custom")
+        message_type_raw = normalize_message_type(
+            message_type_raw,
+            allowed=("text", "custom", "image", "audio"),
+            default="custom",
+        )
         if send_start_users_per_room < 1:
             raise RuntimeError("--chatroom-send-start-users-per-room 必须 >= 1")
         if send_step_users_per_room < 1:
@@ -685,6 +742,8 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             message_bytes=message_bytes,
             message_pattern=message_pattern_raw,
             message_type=message_type_raw,
+            media_image_dir=media_image_dir,
+            media_audio_dir=media_audio_dir,
             send_schedule=send_schedule,
             max_active_senders_per_room=max_active_senders_per_room,
             app_key=lc.app_key,
@@ -704,6 +763,8 @@ def _load_runtime_scenario(environment) -> ChatroomScenarioConfig:
             enable_ack_metrics=enable_ack_metrics,
             strict_join_response=strict_join_response,
         )
+        if message_type_raw in ("image", "audio"):
+            _get_media_pool(_SCENARIO_CACHE)
         return _SCENARIO_CACHE
 
 
@@ -839,6 +900,40 @@ class ChatroomOnlineUser(User):
                     "room_id": self.room_id,
                 },
             )
+
+            def _on_content(from_user, to_user, content, msg_id):
+                self._enqueue_metric(
+                    "receive_content",
+                    context={
+                        "from": from_user,
+                        "to": to_user,
+                        "msg_id": msg_id,
+                        "content_type": getattr(content, "content_type_name", ""),
+                        "room_id": self.room_id,
+                    },
+                )
+                try:
+                    download_received_media(
+                        content,
+                        authorization=default_authorization(),
+                        on_metric=lambda name, rt, ctx, exc: self._enqueue_metric(
+                            name, response_time=rt, context=ctx, exception=exc
+                        ),
+                        metric_context={
+                            "from": from_user,
+                            "to": to_user,
+                            "msg_id": msg_id,
+                            "room_id": self.room_id,
+                        },
+                    )
+                except Exception as exc:
+                    self._enqueue_metric(
+                        "download_error",
+                        exception=exc,
+                        context={"from": from_user, "to": to_user, "msg_id": msg_id, "room_id": self.room_id},
+                    )
+
+            client.on_content_received = _on_content
         client.on_message_sent = lambda meta_id, target, kind: self._enqueue_metric(
             "sync_message_sent",
             context={"meta_id": meta_id, "target": target, "kind": kind, "user": self.username, "room_id": self.room_id},
@@ -1034,6 +1129,27 @@ class ChatroomOnlineUser(User):
     def _send_chatroom_message(self) -> None:
         if self.cfg.message_type == "text":
             self.client.send_chatroom_message(self.room_id, self.cfg.message)
+            self._enqueue_metric(
+                "send_text",
+                context={"user": self.username, "room_id": self.room_id, "message_type": "text"},
+            )
+            return
+
+        if self.cfg.message_type in ("image", "audio"):
+            pool = _get_media_pool(self.cfg)
+            file_path = pool.pick(int(self.user_idx or 1))
+            upload_then_send(
+                self.client,
+                chat_kind="chatroom",
+                target=self.room_id,
+                message_type=self.cfg.message_type,
+                file_path=file_path,
+                authorization=default_authorization(),
+                on_metric=lambda name, rt, ctx, exc: self._enqueue_metric(
+                    name, response_time=rt, context=ctx, exception=exc
+                ),
+                metric_context={"user": self.username, "room_id": self.room_id, "file": file_path.name},
+            )
             return
 
         custom_message = self._build_custom_message()

@@ -1,0 +1,333 @@
+syntax = "proto2";
+
+// Call-only second-layer body contract.
+//
+// This proto is intentionally separate from api/proto/body.proto.  The gateway and
+// route layers continue to treat BusinessRequest.body, BusinessResult.body and
+// MessagePush.body as opaque bytes.  Only plugin/call imports the generated package
+// below to decode and encode Call bodies, so this contract cannot change existing
+// generic body users.
+//
+// Every client-facing Call body begins with BodyType type = 1. Call
+// first decodes BodyBase to probe that discriminator, then decodes the same bytes as
+// the uniquely selected concrete message.  BodyBase is never sent on its own.
+package easemob.imfusion.callbody.v1;
+
+option go_package = "github.com/easemob/easemob-im-fusion/api/proto/gen/go/callbody/v1;callbodyv1";
+
+enum BodyType {
+  BODY_TYPE_UNSPECIFIED = 0;
+  BODY_TYPE_CREATE_CALL = 1;
+  BODY_TYPE_REPORT_RINGING = 2;
+  BODY_TYPE_ACCEPT = 3;
+  BODY_TYPE_REJECT = 4;
+  BODY_TYPE_CANCEL = 5;
+  BODY_TYPE_CALL_SYNC = 6;
+  BODY_TYPE_INVITE_PARTICIPANTS = 7;
+  BODY_TYPE_JOIN = 8;
+  BODY_TYPE_LEAVE = 9;
+  BODY_TYPE_TERMINATE = 10;
+  BODY_TYPE_RESUME_CALL = 11;
+  BODY_TYPE_REPORT_RTC_EVENT = 12;
+  BODY_TYPE_INVITED = 13;
+  BODY_TYPE_PARTICIPANTS_CHANGED = 14;
+  BODY_TYPE_CALL_ENDED = 15;
+  BODY_TYPE_HANDLE_ON_OTHER_DEVICE = 16;
+}
+
+message BodyBase {
+  optional BodyType type = 1;
+}
+
+enum CallKind {
+  CALL_KIND_UNSPECIFIED = 0;
+  CALL_KIND_SINGLE = 1;
+  CALL_KIND_CONFERENCE = 2;
+}
+
+enum CallMediaType {
+  CALL_MEDIA_TYPE_UNSPECIFIED = 0;
+  CALL_MEDIA_TYPE_VOICE = 1;
+  CALL_MEDIA_TYPE_VIDEO = 2;
+}
+
+enum CallLifecycle {
+  CALL_LIFECYCLE_UNSPECIFIED = 0;
+  CALL_LIFECYCLE_OPEN = 1;
+  CALL_LIFECYCLE_ENDED = 2;
+}
+
+enum CallEndReason {
+  CALL_END_REASON_UNSPECIFIED = 0;
+  CALL_END_REASON_CANCELED = 1;
+  CALL_END_REASON_REJECTED = 2;
+  CALL_END_REASON_TIMEOUT = 3;
+  CALL_END_REASON_BUSY = 4;
+  CALL_END_REASON_HANGUP = 5;
+  CALL_END_REASON_LAST_LEFT = 6;
+}
+
+enum RejectReason {
+  REJECT_REASON_UNSPECIFIED = 0;
+  REJECT_REASON_DECLINED = 1;
+  REJECT_REASON_BUSY = 2;
+}
+
+enum OtherDeviceHandleType {
+  OTHER_DEVICE_HANDLE_TYPE_UNSPECIFIED = 0;
+  OTHER_DEVICE_HANDLE_TYPE_ACCEPTED = 1;
+  OTHER_DEVICE_HANDLE_TYPE_REJECTED = 2;
+  OTHER_DEVICE_HANDLE_TYPE_BUSY = 3;
+}
+
+enum ParticipantState {
+  PARTICIPANT_STATE_UNSPECIFIED = 0;
+  PARTICIPANT_STATE_PENDING = 1;
+  PARTICIPANT_STATE_RINGING = 2;
+  PARTICIPANT_STATE_ACCEPTED = 3;
+  PARTICIPANT_STATE_LEFT = 4;
+  PARTICIPANT_STATE_REJECTED = 5;
+  PARTICIPANT_STATE_BUSY = 6;
+  PARTICIPANT_STATE_TIMEOUT = 7;
+  PARTICIPANT_STATE_CANCELED = 8;
+  PARTICIPANT_STATE_HANGUPED = 9;
+}
+
+message CallParticipant {
+  optional string user_id = 1;
+  optional ParticipantState state = 2;
+  optional string device_uuid = 3;
+  optional int64 accepted_at = 4;
+  optional int64 left_at = 5;
+  // RTC uid issued by rest2 for this user (fixed per app + user); absent until the
+  // participant obtains RTC credentials. The token is never part of a participant.
+  optional int64 rtc_uid = 6;
+}
+
+message CallSnapshot {
+  optional string call_id = 1;
+  optional CallKind kind = 2;
+  optional CallMediaType media_type = 3;
+  optional string creator_user_id = 4;
+  repeated CallParticipant participants = 5;
+  optional uint64 revision = 6;
+  optional string conversation_id = 7;
+  optional string ext = 8;
+  optional CallLifecycle lifecycle = 9;
+  optional CallEndReason end_reason = 10;
+  optional int64 created_at = 11;
+  optional int64 established_at = 12;
+  optional int64 ended_at = 13;
+}
+
+message CreateCallRequestBody {
+  optional BodyType type = 1;
+  optional CallKind kind = 2;
+  optional CallMediaType media_type = 3;
+  repeated string target_user_ids = 4;
+  optional uint32 timeout_seconds = 5;
+  optional string push_title = 6;
+  optional string push_content = 7;
+  optional string conversation_id = 8;
+  optional string ext = 9;
+  optional string push_sub_title = 10;
+  // UTF-8 JSON object with string values only; empty bytes means {}.
+  // Call-owned fields override matching keys at delivery.
+  optional bytes push_ext = 11;
+}
+
+message ReportRingingRequestBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+}
+
+message AcceptRequestBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+}
+
+message RejectRequestBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional RejectReason reason = 3;
+}
+
+message CancelRequestBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+}
+
+message CallSyncRequestBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+}
+
+message InviteParticipantsRequestBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  repeated string target_user_ids = 3;
+  optional uint32 timeout_seconds = 4;
+  optional string ext = 5;
+  optional string push_title = 6;
+  optional string push_content = 7;
+  optional string push_sub_title = 8;
+  // UTF-8 JSON object with string values only; empty bytes means {}.
+  // Call-owned fields override matching keys at delivery.
+  optional bytes push_ext = 9;
+}
+
+message JoinRequestBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional string ext = 3;
+}
+
+message LeaveRequestBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+}
+
+message TerminateRequestBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+}
+
+// With connection_recovery enabled, explicitly restores the same device's
+// ACCEPTED/RINGING call after reconnect. Identity comes from the authenticated
+// connection; Sync, login and heartbeat do not cancel the offline grace period.
+// A committed timeout cannot be undone. No wire fields were added for recovery.
+message ResumeCallRequestBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+}
+
+message ReportRtcEventRequestBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional int32 event = 3;
+  optional string target_user_id = 4;
+}
+
+message CreateCallResponseBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional int32 code = 3;
+  optional CallSnapshot snapshot = 4;
+  // RTC token of the requesting user only; present on success.
+  optional string rtc_token = 5;
+}
+
+message ReportRingingResponseBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional int32 code = 3;
+  optional CallSnapshot snapshot = 4;
+}
+
+message AcceptResponseBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional int32 code = 3;
+  optional CallSnapshot snapshot = 4;
+  // RTC token of the requesting user only; present on success.
+  optional string rtc_token = 5;
+}
+
+message RejectResponseBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional int32 code = 3;
+  optional CallSnapshot snapshot = 4;
+}
+
+message CancelResponseBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional int32 code = 3;
+  optional CallSnapshot snapshot = 4;
+}
+
+message CallSyncResponseBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional int32 code = 3;
+  optional CallSnapshot snapshot = 4;
+}
+
+message InviteParticipantsResponseBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional int32 code = 3;
+  optional CallSnapshot snapshot = 4;
+}
+
+message JoinResponseBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional int32 code = 3;
+  optional CallSnapshot snapshot = 4;
+  // RTC token of the requesting user only; present on success.
+  optional string rtc_token = 5;
+}
+
+message LeaveResponseBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional int32 code = 3;
+  optional CallSnapshot snapshot = 4;
+}
+
+message TerminateResponseBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional int32 code = 3;
+  optional CallSnapshot snapshot = 4;
+}
+
+message ResumeCallResponseBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional int32 code = 3;
+  optional CallSnapshot snapshot = 4;
+}
+
+message ReportRtcEventResponseBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional int32 code = 3;
+  optional CallSnapshot snapshot = 4;
+}
+
+message InvitedEventBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  repeated string invited_user_ids = 3;
+  optional string inviter_id = 4;
+  optional uint64 revision = 5;
+  optional string ext = 6;
+  // Shared by new invitees and existing members; original tags 1–6 stay intact.
+  optional CallKind kind = 7;
+  optional CallMediaType media_type = 8;
+  optional string conversation_id = 9;
+  optional string channel_name = 10;
+}
+
+message ParticipantsChangedEventBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional uint64 revision = 3;
+  repeated CallParticipant changes = 4;
+}
+
+message CallEndedEventBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional CallEndReason reason = 3;
+  optional CallSnapshot snapshot = 4;
+}
+
+message HandleOnOtherDeviceEventBody {
+  optional BodyType type = 1;
+  optional string call_id = 2;
+  optional OtherDeviceHandleType handle_type = 3;
+}

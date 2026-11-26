@@ -1,0 +1,116 @@
+syntax = "proto3";
+
+// Offline queue: the stored form of a queued message, and the event that asks a third-party service
+// to notify the recipient.
+// Spec: .kiro/specs/signaling-placement/offline-queue.md §4.2, §6
+//
+// Two audiences, one file, and the split between them is the point:
+//
+//   OfflineEntry     is written to the replicated store and read back by the gateway. It never
+//                    leaves the cluster.
+//   OfflinePushEvent is published to Kafka and consumed by the push service. It leaves the cluster,
+//                    so it carries only what a notification needs.
+//
+// They are separate messages rather than one reused in both places because their compatibility
+// requirements differ: a stored record has to be readable by a future build of this gateway, while an
+// event has to be readable by a component released on somebody else's schedule.
+package easemob.imfusion.offline.v1;
+
+import "api/proto/gateway.proto";
+
+option go_package = "github.com/easemob/easemob-im-fusion/api/proto/gen/go/offline/v1;offlinev1";
+
+// OfflineEntry is one queued message as it sits in the replicated store.
+//
+// The key it is stored under carries the recipient, the channel kind and the queue sequence
+// (offline-queue.md §4.2), so those are not repeated here except where a reader needs them without
+// parsing a key: channel.id, for instance, is per entry and cannot be derived from the bucket.
+message OfflineEntry {
+  // msg_id is the cross-connection identity assigned by routing before realtime delivery.
+  //
+  // It is the client's deduplication key, and it is why MessagePush needed one added back: a queued
+  // entry can be delivered twice — once in realtime to another device, once from the queue after a
+  // reconnect that did not acknowledge — and without a stable id the client cannot tell the two
+  // apart from two distinct messages.
+  string msg_id = 1;
+  // channel is the domain the message belongs to, as the receiving client sees it.
+  easemob.imfusion.gateway.v1.Channel channel = 2;
+  string from = 3;
+  string from_device = 4;
+  string to = 5;
+  int64 created_at = 6;
+  // expires_at_ms drops the entry instead of delivering it.
+  //
+  // Enforced at read time as well as by collection, because collection is periodic: a call invite
+  // whose ring time has passed must not be delivered just because nothing has swept it yet.
+  int64 expires_at_ms = 7;
+  // body is the second-layer body, one message from the body.v1 family, marshalled.
+  //
+  // Opaque here, exactly as in MessagePush: the queue forwards bytes and never parses them.
+  bytes body = 8;
+}
+
+// OfflineCursor is a device's acknowledged position in one queue bucket.
+//
+// Per device, because the queue is per user: a message is queued once, and each of the user's devices
+// consumes it independently. A single shared cursor would make whichever device read first hide the
+// message from the others.
+message OfflineCursor {
+  uint64 acked_queue_seq = 1;
+  int64 updated_at_ms = 2;
+}
+
+// OfflineTruncation records that entries were dropped before a device could read them.
+//
+// It exists so truncation is visible rather than silent. A client that fetched from a cursor below
+// truncated_from_seq has a gap it cannot fill from the queue, and it has to fall back to whatever
+// full-sync its business layer provides — if it were not told, the gap would surface as messages the
+// user simply never received.
+message OfflineTruncation {
+  uint64 truncated_from_seq = 1;
+  // reason is a short stable token for logs and metrics: "overflow" or "retention".
+  string reason = 2;
+  int64 updated_at_ms = 3;
+}
+
+// OfflineDevice is a device the recipient has recently used.
+//
+// The roster exists because the binding directory only lists ONLINE connections: a device that is
+// offline does not appear there at all, so "which devices missed this message" cannot be derived from
+// a delivery result. Without the roster the only available thresholds would be "all devices online"
+// and "none", and a user's second device would silently never receive anything.
+message OfflineDevice {
+  int64 last_seen_ms = 1;
+  // conn_flags are the capability bits the device last negotiated, carried for diagnostics.
+  int64 conn_flags = 2;
+}
+
+// OfflinePushEvent asks the third-party push service to notify a recipient.
+//
+// Published only when the user has no reachable connection (offline-queue.md §4: the notify threshold
+// is stricter than the enqueue threshold). The consumer MUST treat msg_id as an idempotency key: the
+// same event can be published twice when a primary retries after an uncertain write.
+message OfflinePushEvent {
+  // appkey is "{org}#{app}".
+  string appkey = 1;
+  // to is the recipient username. Together with appkey it is the Kafka partition key, so one
+  // recipient's events stay ordered and are easy to trace.
+  string to = 2;
+  string from = 3;
+  easemob.imfusion.gateway.v1.Channel channel = 4;
+  // msg_id matches the queue entry, so a consumer can collapse duplicates and a support engineer can
+  // join a notification to the message it came from.
+  string msg_id = 5;
+  int64 created_at = 6;
+  // expires_at_ms is the point past which notifying is worse than not notifying.
+  //
+  // The consumer MUST check it. A call invite delivered late rings for a call that no longer exists,
+  // which is a worse outcome for the user than a missed notification.
+  int64 expires_at_ms = 7;
+  // event_body is the business-supplied payload that decides what the notification shows. Opaque to
+  // the gateway.
+  bytes event_body = 8;
+  // traceparent is the W3C trace context of the push that produced this event, so the notification
+  // can be joined to it.
+  string traceparent = 9;
+}

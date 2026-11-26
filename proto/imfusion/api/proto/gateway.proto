@@ -1,0 +1,1014 @@
+syntax = "proto3";
+
+package easemob.imfusion.gateway.v1;
+
+
+option go_package = "github.com/easemob/easemob-im-fusion/api/proto/gen/go/gateway/v1;gatewayv1";
+
+enum MessageType {
+  // Message types for communication over the gateway
+  MESSAGE_TYPE_UNSPECIFIED = 0;
+  MESSAGE_TYPE_PING = 1;
+  MESSAGE_TYPE_PONG = 2;
+  MESSAGE_TYPE_ROSTER_REQUEST = 3;
+  MESSAGE_TYPE_ROSTER_RESPONSE = 4;
+  MESSAGE_TYPE_ERROR = 5;
+  // 6-9 were the speech request/response types. Speech is served over HTTP only; the numbers
+  // and names stay reserved so they are never reused with another meaning.
+  reserved 6 to 9;
+  reserved "MESSAGE_TYPE_SPEECH_TRANSCRIPTION_REQUEST", "MESSAGE_TYPE_SPEECH_TRANSCRIPTION_RESPONSE",
+           "MESSAGE_TYPE_SPEECH_RECOGNITION_REQUEST", "MESSAGE_TYPE_SPEECH_RECOGNITION_RESPONSE";
+  MESSAGE_TYPE_SESSION_LIST_REQUEST = 10;
+  MESSAGE_TYPE_SESSION_LIST_RESPONSE = 11;
+  MESSAGE_TYPE_JOINED_GROUPS_REQUEST = 12;
+  MESSAGE_TYPE_JOINED_GROUPS_RESPONSE = 13;
+  // connection-route 协议（.kiro/specs/connection-route/detailed-design/11-protobuf.md §1.1 是唯一权威来源）
+  MESSAGE_TYPE_CONNECT_REQUEST     = 14;  // C->S  request_id 非空
+  MESSAGE_TYPE_CONNECT_RESULT      = 15;  // S->C  回填 request_id
+  MESSAGE_TYPE_DISCONNECT          = 16;  // S->C  request_id 空
+  MESSAGE_TYPE_REFRESH_REQUEST     = 17;  // C->S  request_id 非空
+  MESSAGE_TYPE_REFRESH_RESULT      = 18;  // S->C  回填 request_id
+  MESSAGE_TYPE_SUBSCRIBE_REQUEST   = 19;  // C->S  request_id 非空
+  MESSAGE_TYPE_SUBSCRIBE_RESULT    = 20;  // S->C  回填 request_id
+  MESSAGE_TYPE_UNSUBSCRIBE_REQUEST = 21;  // C->S  request_id 非空
+  MESSAGE_TYPE_UNSUBSCRIBE_RESULT  = 22;  // S->C  回填 request_id
+  MESSAGE_TYPE_ACK                 = 23;  // C->S  request_id 空（累积确认，无响应）
+  // One push message covers one-to-one, group and chatroom alike; the only difference is
+  // channel.type. There is deliberately no second push message with the same fields.
+  MESSAGE_TYPE_MESSAGE_PUSH        = 24;  // S->C  request_id 空
+  MESSAGE_TYPE_PRESENCE_PUSH       = 25;  // S->C  request_id 空
+  MESSAGE_TYPE_RESYNC_NOTICE       = 26;  // S->C  request_id 空（需全量同步）
+  // 后续下推类型继续追加，均保持 field1=type/field2=header
+  MESSAGE_TYPE_BUSINESS_REQUEST    = 27;  // C->S  request_id 非空（业务操作唯一载体）
+  MESSAGE_TYPE_BUSINESS_RESULT     = 28;  // S->C  回填 request_id
+  // 离线队列拉取（offline-queue.md §5.3）。客户端驱动：握手成功后按 channel_type 自行拉取，
+  // 服务端不下发「有离线消息」通知——空读在 owner 本地几乎免费，而在握手路径上插一次跨节点查询
+  // 会拖慢每一次连接建立，包括绝大多数没有离线内容的连接。
+  MESSAGE_TYPE_FETCH_OFFLINE_REQUEST = 29;  // C->S  request_id 非空
+  MESSAGE_TYPE_FETCH_OFFLINE_RESULT  = 30;  // S->C  回填 request_id
+  // conversation 插件会话同步（conversation-ws spec，契约 .agents/spec/conversation-ws.md §4）。
+  // 一条请求同时支持全量（cursor 空）与增量（cursor 非空），游标由客户端持有。
+  MESSAGE_TYPE_SESSION_SYNC_REQUEST  = 31;  // C->S  request_id 非空
+  MESSAGE_TYPE_SESSION_SYNC_RESPONSE = 32;  // S->C  回填 request_id
+}
+
+
+enum ServerStatus {
+  SERVER_STATUS_OK = 0;
+  SERVER_STATUS_BUSY = 1;
+}
+
+// BaseMessage is the shared gateway header.
+// All gateway payload messages must keep this as field 1 so receivers can:
+// 1. unmarshal bytes as BaseMessage
+// 2. inspect base_message.type
+// 3. unmarshal the same bytes as the concrete message type
+message BaseMessage {
+  MessageType type = 1;
+}
+
+// GatewayHeader on requests is optional. On successful roster responses the server fills all fields:
+//   - resource, request_id: copied from the request header (empty if the client omitted them).
+//   - timestamp: server time in Unix milliseconds when the response is sent.
+//   - protocol_version: the version in effect. On a long connection that is the version
+//     negotiated for THAT connection (ConnectResult.protocol_version); on HTTP and gRPC it is
+//     the contract version this build implements, currently 2.
+//
+// Protocol versions differ in where identity comes from:
+//   - v1: every request carries org/app/username and the server acts on them. No handshake.
+//   - v2: a ConnectRequest is required before any other frame, including GetRosterRequest,
+//     and identity is the connection's. Identity fields still present in request bodies are
+//     no longer a source of truth, and a body that DISAGREES with its connection is refused.
+//
+// The clause applies to the long connection only: HTTP and gRPC have no handshake, so those
+// transports keep per-request identity and platform authentication.
+//
+// Fields 1-4 are frozen (already generated and in use). Fields 5+ are the connection-route
+// additions (11-protobuf.md §1.2): message-level extensions and transport delivery metadata.
+// Identity (org/app/username/device) is connection-scoped and never carried here.
+message GatewayHeader {
+  string resource = 1;
+  int64 timestamp = 2;
+  string request_id = 3;
+  int32 protocol_version = 4;
+  // Message-level extensions (XMPP XEP style). Unknown type_url MUST be ignored, never fatal.
+  // The message-level extension point (repeated Any) was removed together with
+  // ConnectRequest.supported_extensions and ConnectResult.enabled_extensions: those two negotiated
+  // extension NAMES while it was the only place extension DATA could travel, so deleting one and
+  // keeping the others would leave half a mechanism, with negotiated capabilities nowhere to go.
+  //
+  // No reserved hole: this protocol is unpublished, so numbers stay contiguous. Adding an
+  // extension point later means appending a new number, not backfilling a gap.
+  // Transport-layer delivery metadata. Absent => QoS0, no seq, no ack requested, no expiry.
+  DeliveryMeta delivery = 5;
+}
+
+// DeliveryMeta carries transport-layer metadata for server pushes. It lives on the header
+// (not on each push message) so every new push type inherits the reliability layer for free,
+// and so a connection node can rewrite only the header when assigning per-connection seq.
+message DeliveryMeta {
+  // Monotonic per-connection sequence, assigned by the connection node that owns the socket.
+  // Only set when qos >= PUSH_QOS_AT_LEAST_ONCE.
+  uint64 seq = 1;
+  // Delivery guarantee. Chosen by the server from message type / channel mapping; clients
+  // cannot request a QoS per message.
+  PushQoS qos = 2;
+  // Server asks the client to send one cumulative Ack now (equivalent to XMPP SM <r/>).
+  bool ack_requested = 3;
+  // Hard deadline in Unix milliseconds. Messages past it MUST be dropped instead of delivered
+  // (RTC signalling such as a ringing invite becomes meaningless once expired).
+  int64 expires_at_ms = 4;
+}
+
+// PushQoS: 0 is the default tier (at-most-once), not "unspecified".
+// QoS2 is intentionally not implemented; use QoS1 plus msg_id business idempotency.
+enum PushQoS {
+  PUSH_QOS_AT_MOST_ONCE = 0;
+  PUSH_QOS_AT_LEAST_ONCE = 1;
+}
+
+// ChatType replaces the previous untyped chat_type / target_type int32 pair.
+// Values intentionally match legacy MessageBody.Type CHAT=1 / GROUPCHAT=2 / CHATROOM=3.
+// ChannelType is the conversation domain. It replaces the former ChatType.
+//
+// ChatType and the string channel prefix expressed the same thing twice, so the two could disagree
+// and neither was authoritative when they did.
+//
+// 1-3 match the msync reference model MessageBody.Type CHAT=1 / GROUPCHAT=2 / CHATROOM=3.
+//
+// The set is not closed to business domains: CALL is one. The cost of that choice is explicit --
+// every new business domain adds a value here, so gateway.proto is edited per domain. The benefit is
+// that a channel has one representation everywhere, including for calls, instead of pushes carrying a
+// separate business-addressing field alongside the channel.
+//
+// NOT every channel type is subscribable. CALL is not, in phase one: there is no channel owner
+// directory, so nothing enumerates subscribers of a call (06-group-limits-priority.md 2.3.1, plan B).
+// Subscribability is enforced where subscriptions are accepted, not by this enum.
+enum ChannelType {
+  CHANNEL_TYPE_UNSPECIFIED = 0;
+  CHANNEL_TYPE_CONV = 1;   // one-to-one conversation; id is the peer username
+  CHANNEL_TYPE_GROUP = 2;  // id is the group id
+  CHANNEL_TYPE_ROOM = 3;   // id is the chatroom id
+  // A call. id is the call id, the same value BusinessRequest.target.id carried, so a client can tie
+  // a push to the call it belongs to from the first layer alone.
+  //
+  // Not subscribable in phase one; see the note above.
+  CHANNEL_TYPE_CALL = 4;
+}
+
+// Channel is the first layer's addressing pair: which kind of domain, and which one within it.
+//
+// Split in two rather than kept as a "group:<id>" prefix string because a prefix packs the
+// discriminator and the identifier into one value, so every parser has to split it itself and any
+// two splitters that disagree drift apart silently. A type field is an enum, so a missed case shows
+// up in a switch.
+//
+// This is the ONE addressing structure in the protocol: pushes, subscriptions and business requests
+// all use it. See BusinessRequest.target for why a parallel structure was merged away.
+message Channel {
+  ChannelType type = 1;
+  string id = 2;  // without appkey (client-facing namespace)
+}
+
+// Message operations (recall / edit / read receipts) are IM semantics and are intentionally not
+// defined here: the target is a signalling channel. When extending to IM, add a MessageOp enum
+// plus op / ref_msg_id / edit_scope fields on the push messages (11-protobuf.md §1.11).
+
+// DisconnectReason is the connection-layer reason code. It is deliberately NOT the 4-digit
+// constants.APICode* space: disconnect reasons and API error codes are different dimensions.
+// Mapping from the internal raft.v1.PurgeReason is documented in 03-route-purge.md §9.
+enum DisconnectReason {
+  DISCONNECT_REASON_UNSPECIFIED = 0;
+  DISCONNECT_REASON_AUTH_FAILED = 1;              // reconnect = false
+  DISCONNECT_REASON_TOKEN_EXPIRED = 2;            // reconnect = true
+  DISCONNECT_REASON_KICKED_BY_OTHER_DEVICE = 3;   // reconnect = false
+  DISCONNECT_REASON_ADMIN_KICK = 4;               // reconnect = true
+  DISCONNECT_REASON_USER_DELETED = 5;             // reconnect = false
+  DISCONNECT_REASON_APP_DISABLED = 6;             // reconnect = false
+  DISCONNECT_REASON_APP_DELETED = 7;              // reconnect = false
+  DISCONNECT_REASON_SLOW_CONSUMER = 8;            // reconnect = true
+  DISCONNECT_REASON_PROTOCOL_ERROR = 9;           // reconnect = false
+  DISCONNECT_REASON_NODE_ISOLATED = 10;           // reconnect = true
+  DISCONNECT_REASON_SERVER_SHUTDOWN = 11;         // reconnect = true
+  DISCONNECT_REASON_RATE_LIMITED = 12;            // reconnect = true
+}
+
+// ResyncReason tells the client why it must run a full offline/roaming sync.
+// This exists because the protocol has no resume: an online drop would otherwise be silent.
+enum ResyncReason {
+  RESYNC_REASON_UNSPECIFIED = 0;
+  RESYNC_REASON_SLOW_CONSUMER_DROP = 1;
+  RESYNC_REASON_QOS_BUFFER_OVERFLOW = 2;
+  RESYNC_REASON_SEQ_GAP = 3;
+  RESYNC_REASON_SERVER_SHUTDOWN = 4;
+}
+
+// PingRequest is also used as the generic header probe for all inbound frames.
+message PingRequest {
+  MessageType type = 1;
+}
+
+message PongResponse {
+  MessageType type = 1;
+  ServerStatus status = 2;
+}
+
+// ErrorCode is reserved for future use. ErrorDetail.code uses 4-digit uint32
+// codes from constants.APICode* (e.g. 1001 for invalid request).
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_INVALID_ARGUMENT = 1;
+  ERROR_CODE_NOT_FOUND = 2;
+  ERROR_CODE_ALREADY_EXISTS = 3;
+  ERROR_CODE_PERMISSION_DENIED = 4;
+  ERROR_CODE_RESOURCE_EXHAUSTED = 5;
+  ERROR_CODE_FAILED_PRECONDITION = 6;
+  ERROR_CODE_ABORTED = 7;
+}
+
+// RosterResponseType indicates whether the roster data is incremental or full.
+enum RosterResponseType {
+  ROSTER_RESPONSE_TYPE_UNSPECIFIED = 0;
+  ROSTER_RESPONSE_TYPE_INCREMENTAL = 1;  // 增量
+  ROSTER_RESPONSE_TYPE_FULL = 2;         // 全量
+}
+
+// ErrorDetail is the canonical error response for all gateway transports (HTTP, WebSocket, gRPC).
+// When returned as an error response, type should be MESSAGE_TYPE_ERROR; code and message use constants.APICode* and human-readable text.
+// code is a 4-digit uint32: first 2 digits = domain (10=common, 11=roster, 12=speech, 13=control-plane, 14=pprof; range 10–99),
+// last 2 digits = sequence within domain (01–99; e.g. 1001 = invalid request, 1002 = unauthorized).
+message ErrorDetail {
+  MessageType type = 1;  // Use MESSAGE_TYPE_ERROR for error responses
+  GatewayHeader header = 2;
+  uint32 code = 3;       // 4-digit API error code (e.g. 1001 from constants.APICode*)
+  string message = 4;    // Human-readable error message
+}
+
+// GetRosterRequest.
+//
+// org / app / username are v1 identity fields. Over a protocol v2 connection they MUST be
+// omitted: identity comes from the ConnectRequest handshake, and a value that disagrees with
+// the connection is rejected with constants.APICodeIdentityMismatch rather than ignored —
+// ignoring it would leave a client convinced it had fetched another user's roster while
+// looking at its own.
+//
+// They are kept rather than removed because the same message serves HTTP and gRPC, where
+// there is no handshake to take an identity from.
+message GetRosterRequest {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  string org = 3;
+  string app = 4;
+  string username = 5;
+  string version = 6;
+  uint64 cursor = 7;
+}
+
+message GetRosterResponse {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  repeated RosterItem data = 3;
+  uint64 cursor = 4;
+  string version = 5;
+  RosterResponseType response_type = 6;  // 增量 or 全量
+}
+
+message RosterItem {
+  string contact = 1;
+  string remark = 2;
+  string metadata = 3;
+  int64 created_at = 4;           // Unix timestamp in milliseconds
+  int64 updated_at = 5;            // Unix timestamp in milliseconds
+  int64 metadata_updated_at = 6;  // Unix timestamp in milliseconds
+}
+
+message GetSessionListRequest {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  string org = 3;
+  string app = 4;
+  string username = 5;
+  int64 last_sync_time = 6;
+  bool need_empty_session = 7;
+  bool need_session_mark = 8;
+}
+
+message GetSessionListResponse {
+  MessageType type = 1;
+  optional GatewayHeader header = 2;
+  repeated SessionItem sessions = 3;
+  optional bool is_last_batch = 4;
+  optional int64 last_sync_finished_ts = 5;
+}
+
+message SessionItem {
+  optional string session_id = 1;
+  optional int32 session_type = 2;
+  optional Meta last_message = 3;
+  optional int64 updated_at = 6;
+  optional int64 pinned_time = 7;
+  optional uint32 unread_count = 8;
+  repeated string marks = 9;
+  optional int64 read_receipt = 10;
+  optional int32 remind_type = 11;
+  optional string group_name = 12;
+  optional string group_avatar = 13;
+  optional string metadata = 14;
+}
+
+message Meta {
+  optional uint64 id = 1;
+  optional JID from = 2;
+  optional uint64 timestamp = 4;
+  optional bytes payload = 6;
+}
+
+message JID {
+  optional string app_key = 1;
+  optional string name = 2;
+  optional string domain = 3;
+  optional string client_resource = 4;
+}
+
+message KeyValue {
+  enum ValueType {
+    VALUE_TYPE_UNSPECIFIED = 0;
+    BOOL = 1;
+    INT = 2;
+    UINT = 3;
+    LLINT = 4;
+    FLOAT = 5;
+    DOUBLE = 6;
+    STRING = 7;
+    JSON_STRING = 8;
+  }
+
+  optional string key = 1;
+  optional ValueType type = 2;
+
+  oneof value {
+    int64 varint_value = 3;
+    float float_value = 4;
+    double double_value = 5;
+    string string_value = 6;
+  }
+}
+
+message MessageBody {
+  message Content {
+    enum Type {
+      TEXT = 0;
+      IMAGE = 1;
+      VIDEO = 2;
+      LOCATION = 3;
+      VOICE = 4;
+      FILE = 5;
+      COMMAND = 6;
+      CUSTOM = 7;
+      COMBINE = 8;
+    }
+
+    enum SubType {
+      SUB_COMBINE = 0;
+      SUB_GIF = 1;
+      SUB_STREAM = 10;
+    }
+
+    message Size {
+      optional double width = 1;
+      optional double height = 2;
+    }
+
+    optional Type type = 1;
+    optional string text = 2;
+    optional double latitude = 3;
+    optional double longitude = 4;
+    optional string address = 5;
+    optional string displayName = 6;
+    optional string remotePath = 7;
+    optional string secretKey = 8;
+    optional int32 fileLength = 9;
+    optional string action = 10;
+    repeated KeyValue params = 11;
+    optional int32 duration = 12;
+    optional Size size = 13;
+    optional string thumbnailRemotePath = 14;
+    optional string thumbnailSecretKey = 15;
+    optional string thumbnailDisplayName = 16;
+    optional int32 thumbnailFileLength = 17;
+    optional Size thumbnailSize = 18;
+    optional string customEvent = 19;
+    repeated KeyValue customExts = 20;
+    optional string buildingName = 21;
+    optional SubType subType = 22;
+    optional string title = 23;
+    optional string summary = 24;
+    optional int32 combineLevel = 25;
+    optional int32 imageType = 26;
+  }
+
+  enum Type {
+    NORMAL = 0;
+    CHAT = 1;
+    GROUPCHAT = 2;
+    CHATROOM = 3;
+    READ_ACK = 4;
+    DELIVER_ACK = 5;
+    RECALL = 6;
+    CHANNEL_ACK = 7;
+    EDIT = 8;
+  }
+
+  enum EditScope {
+    EDIT_SCOPE_UNSPECIFIED = 0;
+    BODY = 1;
+    BODY_AND_EXT = 2;
+  }
+
+  message MessageConfig {
+    optional bool allow_group_ack = 1;
+  }
+
+  message Stream {
+    enum StreamStatus {
+      STREAM_START = 0;
+      STREAM_START_COMPLETED = 1;
+      STREAM_IN_PROGRESS = 2;
+      STREAM_COMPLETED = 3;
+      STREAM_FULL = 4;
+    }
+
+    optional string stream_type = 1;
+    optional uint32 stream_seq = 2;
+    optional StreamStatus stream_status = 3;
+    optional uint32 stream_error = 4;
+    optional int32 stream_finish_reason = 5;
+  }
+
+  optional Type type = 1;
+  optional JID from = 2;
+  optional JID to = 3;
+  repeated Content contents = 4;
+  repeated KeyValue ext = 5;
+  optional uint64 ack_message_id = 6;
+  optional MessageConfig msg_config = 7;
+  optional string ack_content = 8;
+  optional bytes meta = 9;
+  optional bool update_channel = 10;
+  optional uint64 edit_message_id = 11;
+  optional EditScope edit_scope = 12;
+  optional Stream stream = 13;
+  optional int32 userinfo_update_time = 14;
+  optional int32 namecard_update_time = 15;
+}
+
+service RosterService {
+  // GetRoster returns a stream of roster pages. When a response contains cursor,
+  // the server continues querying and sending until no cursor remains.
+  rpc GetRoster(GetRosterRequest) returns (stream GetRosterResponse);
+}
+
+service SessionService {
+  rpc GetSessionList(GetSessionListRequest) returns (stream GetSessionListResponse);
+}
+
+message GetJoinedGroupsRequest {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  string org = 3;
+  string app = 4;
+  string username = 5;
+  int64 last_sync_time = 6;
+  string cursor = 7;
+}
+
+message GetJoinedGroupsResponse {
+  MessageType type = 1;
+  optional GatewayHeader header = 2;
+  repeated GroupItem groups = 3;
+  optional bool is_last_batch = 4;
+  optional int64 last_sync_finished_ts = 5;
+  optional string cursor = 6;
+}
+
+message GroupItem {
+  optional string group_id = 1;
+  optional string group_name = 2;
+  optional string group_owner = 3;
+  optional int64 members_count = 4;
+  optional bool mute_all = 5;
+  optional bool disabled = 6;
+  optional string description = 7;
+  optional string group_avatar = 8;
+  optional uint32 role = 9;
+  optional int64 mute_expiration = 10;
+  optional int32 remind_type = 11;
+  optional uint64 create_at = 12;
+  optional uint64 update_at = 13;
+  optional int64 joined_timestamp = 14;
+}
+
+service GroupService {
+  rpc GetJoinedGroups(GetJoinedGroupsRequest) returns (stream GetJoinedGroupsResponse);
+}
+
+// ---------------------------------------------------------------------------
+// connection-route: connection lifecycle
+// Spec: .kiro/specs/connection-route/detailed-design/11-protobuf.md §1.3
+// Invariant for every message below: field 1 = MessageType, field 2 = GatewayHeader
+// (api/websocket.binaryRequestID depends on the header being field 2).
+// ---------------------------------------------------------------------------
+
+message ConnectRequest {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  string token = 3;
+  // Connection identity quadruple: established once at handshake and bound to the connection
+  // context. Later messages do not repeat it; the server stamps routing/auth from it.
+  string org = 4;
+  string app = 5;
+  string username = 6;
+  string device = 7;  // = XMPP resource
+  // client_name / client_version were dropped (observability only, not required by the protocol),
+  // as was supported_extensions along with the extension mechanism. No reserved holes: the protocol
+  // is unpublished, so numbers stay contiguous.
+  //
+  // There is no conn_id here and one MUST NOT be added. conn_id is assigned by the server and
+  // appears only in ConnectResult. It keys the binding directory (RouteBinding.conn_id) and the
+  // hub's by-id index, so a client-supplied value would let two clients claim the same conn_id: two
+  // connections would then share one directory entry and A's messages would be written to B's
+  // socket. Hashing cannot save this -- the map key collides too. Separately, the SelfDevice
+  // delivery scope matches on conn_id exactly, and takeover detection relies on it being unique and
+  // never reused; a client-controlled value breaks both. For a correlation id available before the
+  // handshake completes, header.request_id already is one.
+  // Capability bits the client declares, as a bitwise OR of constants.ConnFlag*.
+  //
+  // Plural because it is a set: a singular name invites `capabilities == ConnFlagPush`,
+  // which compiles and even passes a test that declares only one capability.
+  int64 declared_capabilities = 8;
+  int32 max_protocol_version = 9;  // highest protocol version the client supports
+  // No resume fields: resume is intentionally out of scope (10-protocol.md §6.4).
+}
+
+message ConnectResult {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  string conn_id = 3;  // the single connection identifier; not reused across reconnects
+  // Connection node id (= raft RingMember.node_id). Diagnostics/log correlation only:
+  // clients MUST NOT use it to address a reconnect (no sticky LB, requirements R5.2).
+  //
+  // Named after what it identifies and matching the field it references, so a reader
+  // does not have to guess whether it holds an id, an address or a name.
+  string serving_node_id = 4;
+  // How often keepalive is expected, in seconds. 0 = the server does not drive it.
+  //
+  // Not called "ping": PING is a MessageType, while this is a duration. A caller
+  // reading GetPing() would reasonably expect a ping, not an interval.
+  uint32 keepalive_interval_seconds = 5;
+  // true = the server sends PING and the client MUST answer PONG.
+  // false = only the client drives PING.
+  bool server_driven_keepalive = 6;
+  // Whether the token has a finite lifetime at all. When false, token_ttl_seconds is
+  // token_expires / token_ttl_seconds were dropped. Cost: a client cannot refresh proactively and
+  // must absorb one failure before calling RefreshRequest. enabled_extensions went with the
+  // extension mechanism. No reserved holes: the protocol is unpublished.
+  //
+  // Capability bits the server actually enabled: a subset of
+  // ConnectRequest.declared_capabilities.
+  int64 enabled_capabilities = 7;
+  int32 protocol_version = 8;  // negotiated version in effect for this connection
+
+  // 0 means the handshake succeeded. Non-zero is the failure reason (constants.APICode*), and every
+  // other field is then meaningless.
+  //
+  // The handshake is the one exchange whose failure does NOT come back as ErrorDetail. This is not a
+  // second error track: it means ConnectRequest has exactly one response type. The handshake is also
+  // the only exchange where the client has no established state to fall back on, so if failure
+  // arrived as a different message type, a client that only handles ConnectResult would wait forever
+  // -- on the most critical path, and as a hang rather than an error. Putting the code in the message
+  // the client already awaits removes that failure mode.
+  uint32 error_code = 9;
+
+  // Meaningful only when error_code is non-zero. Same name and meaning as
+  // Disconnect.should_reconnect, because it is the same concept.
+  //
+  // Required, not optional: without it a client cannot tell a fatal handshake failure from a
+  // retryable one, so a client whose credentials were revoked would reconnect, fail, and reconnect
+  // again -- the same self-sustaining loop that dropping Disconnect would cause. A reserved code
+  // range would express the same thing, but a range is an implicit contract living only in prose,
+  // whereas a field can be checked.
+  bool should_reconnect = 10;
+  // No session / session_present: a session equals a connection, and reconnect realigns state at
+  // the business layer (10-protocol.md §6.4).
+}
+
+message Disconnect {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  DisconnectReason reason = 3;
+  string detail = 4;     // human readable detail; clients MUST NOT branch on it
+  // Whether the client should reconnect at all. false = stop reconnecting.
+  bool should_reconnect = 5;
+  // reconnect_after_ms tells the client how long to wait before reconnecting.
+  // Only meaningful when reconnect is true; 0 means "use your own backoff".
+  //
+  // The server sets this because only the server knows the global picture: how
+  // many connections are being drained, how many nodes remain, and how much
+  // handshake headroom there is. A client only knows about itself, so
+  // client-side jitter alone cannot spread a whole node's worth of
+  // reconnections. Having the server schedule the retry window is the single
+  // most effective defence against a reconnect storm, and it is what turns a
+  // node drain from a burst into a flat line.
+  //
+  // Clients SHALL honour it in preference to their own backoff; servers SHALL
+  // spread the value across a window rather than sending a constant.
+  int64 reconnect_after_ms = 6;
+}
+
+message RefreshRequest {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  string token = 3;
+}
+
+message RefreshResult {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  // Same meaning as on ConnectResult: whether the refreshed token has a finite
+  // lifetime, and how much of it is left.
+  bool token_expires = 3;
+  uint32 token_ttl_seconds = 4;
+}
+
+// ---------------------------------------------------------------------------
+// connection-route: channel subscription (11-protobuf.md §1.4)
+// Client-facing channels are "group:<id>" / "room:<id>" / "conv:<peer>" and MUST NOT contain
+// an appkey. The server derives the internal channelKey = appkey|<id> from connection identity.
+// ---------------------------------------------------------------------------
+
+message SubscribeRequest {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  // Structured, not "group:42" prefix strings.
+  //
+  // A channel has exactly one client-facing representation. Subscribing with a prefix string while
+  // pushes carry a structured channel is the same concept spelled two ways: it needs two splitters,
+  // and if they disagree the same channel is indexed into two buckets, so a fan-out enumerates only
+  // part of its subscribers and nothing reports an error.
+  repeated Channel channels = 3;
+}
+
+message ChannelResult {
+  Channel channel = 1;
+  uint32 code = 2;     // 0 = success, otherwise constants.APICode*
+  string message = 3;  // distinguishes non-member / not found / quota exceeded
+}
+
+message SubscribeResult {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  repeated ChannelResult results = 3;
+}
+
+message UnsubscribeRequest {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  repeated Channel channels = 3;
+}
+
+message UnsubscribeResult {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  repeated ChannelResult results = 3;
+}
+
+// ---------------------------------------------------------------------------
+// The second-layer body lives in api/proto/body.proto (package easemob.imfusion.body.v1).
+//
+// It is deliberately NOT imported here. MessagePush.body and BusinessRequest.payload are `bytes`, so this
+// file has no reference to any body type, and body.proto has none to this one. That zero-import
+// boundary is the reason the second layer is a separate file, and it should be asserted in CI.
+// Spec: 11-protobuf.md §2.0.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// connection-route: server pushes (11-protobuf.md §1.6). request_id is empty.
+// seq/qos live in header.delivery, never in the push body.
+// ---------------------------------------------------------------------------
+
+message MessagePush {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  // The only thing that distinguishes a one-to-one push from a group or chatroom one. There used to
+  // be a separate GroupPush with identical fields; it was deleted because the discriminator lives
+  // here, so two messages meant every field addition had to be made twice and a missed one produced
+  // no compile error.
+  Channel channel = 3;
+  string from = 4;         // sender username, stamped by the server
+  // msg_id was dropped: with no persistence there is no cross-connection identity to carry, and QoS
+  // correlation uses header.delivery.seq. chat_type was superseded by channel.type -- two fields
+  // expressing one thing can disagree. client_msg_id was dropped because with body repeated there is
+  // no per-element correspondence, so optimistic-UI matching moves into the body.
+  //
+  // No reserved holes: the protocol is unpublished, so numbers stay contiguous.
+  int64 created_at = 5;
+  // Second-layer body: one message from the body.v1 family, marshalled.
+  //
+  // Opaque here so a forwarding node needs no knowledge of body types. The receiver unmarshals
+  // body.v1.BodyBase to read the discriminator, then unmarshals these SAME bytes as the concrete
+  // message -- the discipline BaseMessage establishes for the first layer, applied to the second.
+  //
+  // Named body, never payload or frame: `frame` is an encoded FIRST-layer message, and decoding one
+  // as the other succeeds and yields an empty message instead of an error. See 0.3.1 rule 7.
+  //
+  // Repeated: one push may batch several bodies. The probe applies per element.
+  //
+  // Only bodies in the SAME EXPIRY EQUIVALENCE CLASS may be batched together.
+  // header.delivery.expires_at_ms is one value for the whole frame while signalling expiry is
+  // per-body (ringing), so a mixed batch forces a choice between delivering expired bodies and
+  // dropping live ones. An implementation that batches on "flush when full" will hit this.
+  repeated bytes body = 6;
+  // Original recipient. Required for multi-device carbon: on the sender's other devices
+  // from == self, so "recipient is implicitly this connection" is not enough (XEP-0280).
+  string to = 7;
+  string from_device = 8;    // sending device, for self-echo detection
+  // msg_id is the cross-connection identity of this message, and the client's deduplication key.
+  //
+  // It was deliberately absent while the gateway had no persistence, on the grounds that there was no
+  // identity to carry across connections and QoS correlation used header.delivery.seq. The offline
+  // queue changed that premise: the same message can arrive twice — in realtime on one device, and
+  // from the queue on a device whose reconnect did not acknowledge — and seq cannot relate them,
+  // because it is assigned per connection by whichever node holds the socket.
+  //
+  // Set whenever the message was queued. Empty for a push with no offline semantics, which is the
+  // signalling case: there is no queue entry to be identical to.
+  string msg_id = 9;
+
+  // Field numbers 12+ are planned for future IM semantics
+  // (op / ref_msg_id / edit_scope / msg_config / update_channel).
+}
+
+message PresencePush {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  string username = 3;
+  int32 status = 4;
+  string device = 5;
+  // When the presence changed, in Unix milliseconds.
+  int64 changed_at_ms = 6;
+}
+
+// ResyncNotice declares a gap on this connection. It does NOT prescribe how to recover.
+//
+// Phase one has no offline or history store, so "run a full sync" would point at nothing. The
+// division of labour is: the gateway states that a gap exists, and the business layer realigns its
+// own state however its semantics require — a call client re-queries the current call state rather
+// than replaying missed signals. from_seq and dropped_count are diagnostics only; the gateway never
+// retransmits, which is why drops must be explicit.
+//
+// Spec: 11-protobuf.md 1.6.
+message ResyncNotice {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  ResyncReason reason = 3;
+  Channel channel = 4;  // optional scope; unset = the whole connection
+  uint64 from_seq = 5;  // optional known gap start
+  int32 dropped_count = 6;    // optional observability hint, not an exact guarantee
+}
+
+// ---------------------------------------------------------------------------
+// connection-route: business operations (11-protobuf.md 1.12).
+//
+// The client has no HTTP, so business operations ride the long connection. They share ONE
+// request/response pair rather than getting a MessageType each, because the invariant is not "never
+// add a type" but:
+//
+//   the number of first-layer types must not grow with the number of business operations.
+//
+// This pair is added once; no business domain or operation touches the first layer again.
+//
+// The direction matters: send was merged INTO this pair, not the other way round. Had business
+// operations been put inside SendRequest instead, two problems would follow:
+//
+//   - `to` would be overloaded. Its contract was "recipient", and an operation like creating a call
+//     has no recipient, so `to` would have meant "the resource this operation targets" instead.
+//     Which meaning applied would depend on the body, and the body is opaque to the first layer, so
+//     the first layer could not tell. That is the same discriminator-not-with-the-payload shape the
+//     body model removed.
+//   - Dispatch would collide. WebSocket dispatch is map[int32]handler and a duplicate registration
+//     is a startup error, so MESSAGE_TYPE_SEND_REQUEST can belong to exactly one plugin. Sharing it
+//     would force one plugin to parse another plugin's protocol and route to it, which couples
+//     plugins directly.
+//
+// Both follow from the same fact: SendRequest was the message for sending a message, and every field
+// it carried was send semantics, so putting other operations in it would have turned it into a union.
+// service and key solve both without opening payload: one dispatches, the other places. The
+// recipient goes back where it belongs -- inside the business payload, or derived by the business
+// layer from its own state.
+// ---------------------------------------------------------------------------
+
+message BusinessRequest {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  // The entity this operation acts on, using the one addressing structure (Channel).
+  //
+  //   type is also the platform's DISPATCH key: it selects a handler and the platform does not
+  //        interpret its business meaning.
+  //   id   is also the ring's PLACEMENT key, but ONLY for a domain that declared itself
+  //        placement-owned (RegisterPlacementOwnedHandler or an explicit conn-only proxy). For such a domain:
+  //          non-empty -> owner = Locate(ChannelKey(appkey, type, id)); the owner must handle it
+  //          empty     -> a conn-only proxy assigns a fresh server id before owner forwarding;
+  //                       the owner validates the opaque operation and consumes the assigned id.
+  //                       A node with a local domain handler delegates id-less requests to it;
+  //                       CreateCall then assigns an id before forwarding when routing is enabled.
+  //                       Client-supplied ids must never acquire the server-assigned marker.
+  //        For every other domain, id belongs to that domain's own semantics. The conversation relay
+  //        uses it as the recipient username, which has no owner at all. A reader MUST NOT decide
+  //        placement from "id is non-empty" alone -- the domain's declaration is what makes an id
+  //        placeable, and inferring it would silently break every domain where id means something
+  //        else.
+  //
+  // Both sit in the first layer rather than inside body so that extracting either has exactly one
+  // form. Left in the body, every business plugin would re-implement "parse body, pull out the id,
+  // build the key, forward" -- steps that can each go wrong differently.
+  //
+  // There used to be a separate BusinessTarget{service, id} of identical shape whose service was an
+  // open string. Once CHANNEL_TYPE_CALL existed the two named the same domains, so `call` had two
+  // spellings that could disagree with nothing to detect it -- and a disagreement would count one
+  // call as two distinct entities on the push side and the request side.
+  Channel target = 3;
+  // Second-layer body: one message from the body.v1 family, marshalled.
+  //
+  // Opaque here so a forwarding node needs no knowledge of body types. The receiver unmarshals
+  // body.v1.BodyBase to read the discriminator, then unmarshals these SAME bytes as the concrete
+  // message -- the discipline BaseMessage establishes for the first layer, applied to the second.
+  //
+  // Named body, never payload or frame: `frame` is an encoded FIRST-layer message, and decoding one
+  // as the other succeeds and yields an empty message instead of an error. See 0.3.1 rule 7.
+  //
+  // Neither the platform nor the routing layer unmarshals it.
+  bytes body = 4;
+}
+
+message BusinessResult {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  // Second-layer body: one message from the body.v1 family, marshalled.
+  //
+  // Opaque here so a forwarding node needs no knowledge of body types. The receiver unmarshals
+  // body.v1.BodyBase to read the discriminator, then unmarshals these SAME bytes as the concrete
+  // message -- the discipline BaseMessage establishes for the first layer, applied to the second.
+  //
+  // Named body, never payload or frame: `frame` is an encoded FIRST-layer message, and decoding one
+  // as the other succeeds and yields an empty message instead of an error. See 0.3.1 rule 7.
+  //
+  // Not a union: it has one meaning, and its discriminator travels inside it.
+  bytes body = 3;
+  // No code field: failures are returned as ErrorDetail, the single error track.
+}
+
+// ---------------------------------------------------------------------------
+// Offline queue fetch (offline-queue.md §5.3).
+//
+// Client driven, and deliberately so. The server does not push the backlog: a client woken by a
+// vendor notification wants the CALL bucket first, and a server-driven drain would send whatever is
+// oldest — which for a device with a week of chat backlog means the invite arrives after everything
+// else, long past its ring time.
+//
+// One bucket per request, because one cursor per bucket is what keeps them independent: a shared
+// cursor could not express "the invites are consumed, the messages are not".
+// ---------------------------------------------------------------------------
+
+message FetchOfflineRequest {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  // channel_type selects the bucket. The queue is partitioned by it rather than by an invented class
+  // enum: a second discriminator beside channel.type could disagree with it, and nothing would
+  // detect that.
+  ChannelType channel_type = 3;
+  // from_cursor is the last position this device acknowledged, and sending it IS the acknowledgement.
+  //
+  // Fetching alone does not advance the cursor. If it did, a response lost in the network would take
+  // the messages with it — at-least-once would degrade to at-most-once exactly when the network is
+  // least reliable.
+  uint64 from_cursor = 4;
+  // limit caps the entries returned. The server clamps it to its configured maximum rather than
+  // rejecting an oversized value.
+  int32 limit = 5;
+}
+
+message FetchOfflineResult {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  ChannelType channel_type = 3;
+  // entries are in queue order, oldest first. Expired entries are omitted rather than returned with a
+  // flag: a client that had to filter them would be reimplementing an expiry rule it cannot see.
+  repeated OfflineEntryView entries = 4;
+  // next_cursor is what to send as from_cursor on the next request, which also acknowledges this one.
+  uint64 next_cursor = 5;
+  bool has_more = 6;
+  // truncated reports that entries before from_cursor were dropped before this device read them, so
+  // the queue cannot fill the gap.
+  //
+  // Reported rather than silently omitted: the client has to fall back to whatever full sync its
+  // business layer provides, and a gap it is not told about surfaces as messages the user never got.
+  bool truncated = 7;
+}
+
+// OfflineEntryView is a queued message as the client sees it.
+//
+// Shaped like MessagePush on purpose — same channel, same from/to, same opaque body — so a client can
+// route a fetched entry through the handler it already has for realtime pushes. It is a separate
+// message rather than a reused MessagePush because a fetched entry has no per-connection delivery
+// metadata: seq and qos belong to a socket, and this one was never sent over any.
+message OfflineEntryView {
+  string msg_id = 1;
+  Channel channel = 2;
+  string from = 3;
+  string from_device = 4;
+  string to = 5;
+  int64 created_at = 6;
+  // queue_seq is this entry's position, which the client echoes back as from_cursor once it has the
+  // entry safely.
+  uint64 queue_seq = 7;
+  // body is the second-layer body, marshalled, with the same decoding discipline as MessagePush.body.
+  bytes body = 8;
+  // expires_at_ms is when this entry stops being worth acting on.
+  //
+  // Sent to the client because the server cannot decide it alone: a page read at the moment of expiry
+  // may still contain an entry that is stale by the time the client processes it, and for a call invite
+  // acting on a stale entry means ringing for a call that has ended. The client MUST check it.
+  int64 expires_at_ms = 9;
+}
+
+// ---------------------------------------------------------------------------
+// connection-route: reliability + upstream send (11-protobuf.md §1.7 / §1.8)
+// ---------------------------------------------------------------------------
+
+message Ack {
+  MessageType type = 1;
+  GatewayHeader header = 2;
+  // Cumulative: everything up to and including seq has been RECEIVED (XMPP SM "h").
+  // Scope is this connection only; it is not a cross-reconnect retransmit anchor.
+  uint64 seq = 3;
+}
+
+// ---------------------------------------------------------------------------
+// conversation 插件会话同步（conversation-ws spec；契约 .agents/spec/conversation-ws.md §4）
+// ---------------------------------------------------------------------------
+//
+// cursor 空=全量，非空=上一轮完成位置之后的增量。全量一次请求连续分批返回；
+// 增量一次请求只回一条包含全部变化的响应。仅成功末批提供下一轮同步游标。
+// 身份来自连接（v2 握手），请求体不携带 org/app/username。
+
+message SessionSyncRequest {
+  MessageType type = 1;              // MESSAGE_TYPE_SESSION_SYNC_REQUEST
+  GatewayHeader header = 2;          // request_id、resource；身份来自连接
+  string cursor = 3;                 // 空=全量；非空=已完成的同步游标（v2）
+  int32 batch_size = 4;              // 仅全量：默认50，最大100；增量忽略
+  bool include_empty = 5;            // 默认 false：不返回空会话（已删会话不受此过滤影响）
+}
+
+message SessionSyncItem {
+  optional string session_id = 1; // [本期填] 对端用户名 / 群ID / 聊天室ID
+  optional int32 session_type = 2; // [本期填] 0=单聊，1=群聊，2=聊天室
+  optional Meta last_message = 3;  // [本期填] gatewayv1.Meta，payload 见 §4.1
+  optional int64 updated_at = 6;   // [本期填] 会话状态更新时间，毫秒
+  optional int64 pinned_time = 7;  // [本期填] 置顶时间，毫秒；0=未置顶
+  optional uint32 unread_count = 8;// [本期填]
+  repeated string marks = 9;       // 三种会话的标记；成功空结果通过 resolved_fields 表达清空
+  optional int64 read_receipt = 10;// [本期填] 毫秒；开关关闭或缺失时不设置
+  optional int32 remind_type = 11; // [待定位表] 免打扰，计划直查 im_app_user_settings
+  optional string conversation_name = 12;   // 本期仅群聊资料
+  optional string conversation_avatar = 13; // 本期仅群头像；成功空字符串表示清空
+  optional string metadata = 14;   // [不使用] 不使用；conversation不查询、不赋值
+  optional bool all_blocked = 15;  // 群全员禁言
+  optional bool blocked = 16;      // 当前成员个人禁言
+  optional int32 total_count = 17; // 群成员数
+  optional bool disabled = 18;     // 群禁用状态
+  optional uint64 createAt = 19;   // [本期填] 毫秒
+  optional int64 joined_timestamp = 20; // 当前成员入群时间，Unix 毫秒
+  optional uint32 role = 21;       // 1群主、2管理员、3普通成员；本期只补群聊，单聊无角色
+  optional string group_owner = 22;// 群主用户名
+  optional uint64 seq = 23;        // 三种会话的 im_channel.last_msg_sequence
+  optional bool archived = 24;     // [本期不填] 归档不等于删除
+  optional bool deleted = 25;      // [本期填] 增量软删除标记
+  optional string session_record_id = 26; // [本期填] im_session.id，十进制字符串
+  // Successfully resolved extension fields, using proto field names. Listed fields
+  // replace cached values; a listed absent/empty value clears the cached field.
+  // Unlisted extensions retain their cached values, even if present in this item.
+  // Scope: marks, seq, conversation_name, conversation_avatar, group_owner,
+  // total_count, disabled, all_blocked, blocked, joined_timestamp, role.
+  // Unknown names are ignored. deleted=true takes precedence over this list.
+  // Do not list fields on query failure or before their enrichment is implemented.
+  repeated string resolved_fields = 27;
+}
+
+message SessionSyncResponse {
+  MessageType type = 1;              // MESSAGE_TYPE_SESSION_SYNC_RESPONSE
+  GatewayHeader header = 2;          // 回填请求 request_id
+  repeated SessionSyncItem sessions = 3;
+  string next_cursor = 4;            // 仅成功末批携带：身份、选项和固定同步边界
+  bool is_last_batch = 5;
+  uint32 batch_seq = 6;              // 全量从1递增；增量固定1
+}

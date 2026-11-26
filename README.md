@@ -8,6 +8,15 @@
 - [docs/specs/core.md](./docs/specs/core.md)
 
 ## 快速开始
+
+原生协议迁移进行中：token 登录载荷依赖 `easemob-sdk==5.1.0+py.2.0.1`。在 macOS ARM64、Python 3.10 及以上环境中，先安装对应的 SDK wheel：
+
+```bash
+python -m pip install /path/to/easemob_sdk-5.1.0+py.2.0.1-cp310-abi3-macosx_11_0_arm64.whl
+```
+
+此 wheel 不能用于 Linux Pod；Linux 需要相同版本的兼容平台包。当前仍保留部分 Python protobuf 编解码及 `protobuf` 依赖，迁移尚未完成。
+
 1. 配置
 - 编辑 `config/config.yaml` 与 `config/.env`（YAML）
 - 统一通过 `active_env` 选择环境
@@ -49,5 +58,8 @@ locust -f loadtests/longconn/locustfile_singlechat_online.py --headless -u 20 -r
 - `loadtests/`：HTTP 与长连接压测脚本
 - `apis/`：REST API 封装
 - `utils/`：配置与基础能力
+- `pb/msync/`：现有 IM/MSync 协议生成模块，使用 `from pb.msync import msync_pb2`
+- `pb/imfusion/`：全域通讯协议生成模块，使用 `from pb.imfusion import gateway_pb2`
+- `proto/imfusion/`：全域通讯协议源文件与生成说明
 - `tests/`：回归与校验
 - `record/`：压测记录、问题记录、改动记录

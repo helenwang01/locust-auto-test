@@ -1,0 +1,218 @@
+syntax = "proto3";
+
+package easemob.imfusion.raft.v1;
+
+option go_package = "github.com/easemob/easemob-im-fusion/api/proto/gen/go/raft/v1;raftv1";
+
+// RaftCommand is the log entry applied to the FSM.
+message RaftCommand {
+  string op    = 1;   // "set" | "delete" | "add_node" | "remove_node"
+  string key   = 2;
+  bytes  value = 3;
+}
+
+// RaftSnapshot is the serialized form of the full FSM state (used by Persist/Restore).
+message RaftSnapshot {
+  repeated KVEntry entries = 1;
+}
+
+// KVEntry wraps a value stored in the Raft KV store.
+message KVEntry {
+  string key   = 1;
+  bytes  value = 2;   // raw JSON bytes from the API caller
+}
+
+// NodeInfo describes a cluster member stored in the FSM.
+message NodeInfo {
+  string node_id   = 1;
+  string raft_addr = 2;
+  string api_addr  = 3;
+  string role      = 4;
+  int64  joined_at = 5;
+}
+
+// AppConfig holds application-level configuration stored in the FSM.
+message AppConfig {
+  string appkey     = 1;
+  string config_key = 2;
+  bytes  config     = 3;   // JSON-encoded map[string]any
+  int64  updated_at = 4;
+  string updated_by = 5;
+  string remark     = 6;
+}
+
+// SpeechAppConfig holds persisted app speech configuration for one appkey.
+// app_config preserves shared metadata while speech fields are directly
+// readable by the speech data plane without JSON decoding.
+message SpeechAppConfig {
+  AppConfig app_config = 1;
+  string service       = 2;
+  optional bool enabled = 3;
+  string edition       = 4;
+  int64 created_at     = 5;
+}
+
+// SpeechUsage holds persisted speech trial usage for one appkey.
+message SpeechUsage {
+  string appkey     = 1;
+  string service    = 2;
+  string edition    = 3;
+  int64  used       = 4;
+  int64  updated_at = 5;
+}
+
+// MessageRoutingConfig holds one app-level execution override for a fixed
+// Message action and canonical conversation target type. The Raft key retains
+// the action/target dimensions; this payload keeps shared app-config metadata
+// and the selected implementation directly readable by the message plugin.
+message MessageRoutingConfig {
+  AppConfig app_config     = 1;
+  string implementation    = 2; // "fusion" | "legacy"
+}
+
+// ---------------------------------------------------------------------------
+// connection-route: node-level ring state (11-protobuf.md §3)
+// These messages hold NO user-level fields: no appkey, username, conn_id or device.
+// Per-user RouteBinding lives in api/proto/route.proto and never enters Raft.
+// ---------------------------------------------------------------------------
+
+enum RingMemberState {
+  RING_MEMBER_STATE_UNSPECIFIED = 0;
+  RING_MEMBER_STATE_JOINING = 1;  // registered, heartbeat unconfirmed, not in the ring
+  RING_MEMBER_STATE_LIVE = 2;     // in the ring
+  RING_MEMBER_STATE_LEAVING = 3;  // graceful shutdown: out of the ring, address still reachable
+  RING_MEMBER_STATE_FENCED = 4;   // heartbeat lost, fenced out, awaiting GC
+  // Registered and heartbeating, but its replicated store has not been caught up, so it is NOT in
+  // the ring (.kiro/specs/signaling-placement/replicated-storage.md §3.2).
+  //
+  // Out of the ring is exactly the right consequence, and it is why this is a member state rather
+  // than a flag beside one: the ring decides both the routing owner and the storage primary, so a
+  // node whose store cannot be trusted must not become either. Keeping it in the ring while
+  // excluding it from storage would split the two apart, and owner-local reads — the property the
+  // whole storage design rests on — would silently start reading the wrong node.
+  //
+  // The leader records what the member reports and commits the promotion; it does not judge
+  // readiness itself, because only the node holding the data knows whether it has all of it.
+  RING_MEMBER_STATE_CATCHING_UP = 5;
+}
+
+// NodeKind replaces the previous repeated string kinds: a typo in a string becomes a runtime bug.
+enum NodeKind {
+  NODE_KIND_UNSPECIFIED = 0;
+  NODE_KIND_CONN = 1;   // carries client connections
+  NODE_KIND_OWNER = 2;  // participates in the owner ring
+}
+
+// PurgeReason is defined here because AppTombstone persists it, so the numbering must be frozen.
+// route.proto imports this enum instead of borrowing raw int32 values.
+// The client-visible form is gateway.v1.DisconnectReason (mapping: 03-route-purge.md §9).
+enum PurgeReason {
+  PURGE_REASON_UNSPECIFIED = 0;
+  PURGE_REASON_USER_DELETED = 1;
+  PURGE_REASON_APP_DISABLED = 2;
+  PURGE_REASON_APP_DELETED = 3;
+  PURGE_REASON_ADMIN_KICK = 4;
+  PURGE_REASON_KICKED = 5;  // taken over by another login on the same device
+}
+
+message RingMember {
+  string node_id = 1;      // unique per process instance, never reused
+  uint64 incarnation = 2;  // process start timestamp in ms (diagnostics only)
+  string grpc_addr = 3;    // data plane delivery address
+  RingMemberState state = 4;
+  int64 state_since_ms = 5;
+  uint32 ring_version = 6;             // topology contract version
+  repeated NodeKind kinds = 7;         // orthogonal capabilities
+  repeated string owner_groups = 8;    // tenant groups; empty = shared. Config-defined, so string.
+  // weight expresses STATIC machine capacity only, e.g. a 16C32G node holding
+  // twice the directory of an 8C16G one. It is realised as that many virtual
+  // ring candidates, so load is exactly proportional to it.
+  //
+  // Anything that varies with load (CPU utilisation, current connection count,
+  // remaining connection capacity) MUST NOT be mapped here: it creates a
+  // load -> weight -> migration -> warmup -> more load feedback loop. Connection
+  // limits belong in handshake admission control, not the ring.
+  //
+  // 0 is treated as 1 so an omitted field does not silently shrink the ring.
+  uint32 weight = 9;
+  // az is the availability zone. Used for affinity and for spreading directory
+  // replicas when R > 1; it plays no part in placement when R = 1.
+  string az = 10;
+}
+
+// RingTopology carries the two view identifiers. Both are required, and they
+// answer different questions:
+//
+//   topology_hash     - content addressed: "do two nodes hold the same view?"
+//   placement_version - leader assigned, monotonic: "which view is newer?"
+//
+// A content-addressed hash cannot order two views because it is NOT monotonic:
+// {A,B,C} -> add D -> remove D restores the original hash. A request delayed
+// across that round trip would carry a hash that compares equal again, so the
+// hash is disqualified as a fencing token. Any decision that must reject stale
+// callers (kick, ban, delete user, device-limit arbitration) compares
+// placement_version instead, and compares it for strict equality.
+//
+// RingTopology is the topology part of a RingSnapshot. A new leader restores
+// placement_version and the slot table from the active snapshot; heartbeats only raise the
+// version further when a member has seen a higher one.
+message RingTopology {
+  uint64 topology_hash = 1;  // computed from the LIVE member set (node_id + incarnation)
+  int64 updated_at_ms = 2;
+  uint32 live_count = 3;     // redundant, diagnostics only
+  uint64 placement_version = 4;
+  // slot_assignment is the committed owner and epoch of every placement slot
+  // (signaling-placement correctness C1.1), published in the same snapshot as the
+  // placement_version and topology_hash it was computed for.
+  SlotAssignment slot_assignment = 5;
+}
+
+// RingSnapshot is one immutable, complete placement view (signaling-placement correctness
+// C5): every member record, the topology and the slot table, decided together by the
+// leader. It is stored encoded and split into chunks under ring/snapshot/<revision>/, and
+// becomes visible only when ring/active names its revision. Readers never combine parts of
+// two snapshots.
+message RingSnapshot {
+  uint64 revision = 1;
+  repeated RingMember members = 2;
+  RingTopology topology = 3;
+}
+
+// RingActive is the ring/active pointer: the one key whose write publishes a snapshot.
+// Written after every chunk of the snapshot it names, so a reader that sees it can load a
+// complete snapshot; digest and size let the reader reject a torn or foreign read.
+message RingActive {
+  uint64 revision = 1;
+  uint32 chunk_count = 2;
+  bytes digest = 3;            // SHA-256 of the concatenated chunks
+  uint64 size = 4;             // total bytes of the concatenated chunks
+  uint64 placement_version = 5; // diagnostics only; the snapshot is authoritative
+  int64 updated_at_ms = 6;
+}
+
+// SlotAssignment is the runtime ownership authority: slot -> (owner, epoch).
+//
+// Encoded densely because it is rewritten on every topology change: owners lists the
+// distinct node ids, owner_index holds one big-endian uint16 index into owners per slot,
+// and epochs one value per slot. Size is O(slot_count), independent of users.
+message SlotAssignment {
+  uint32 slot_count = 1;
+  repeated string owners = 2;
+  bytes owner_index = 3;
+  repeated uint64 epochs = 4;
+  // pending_index holds, per slot, a big-endian uint16 index into owners of the node a planned
+  // handoff moves the slot to (PREPARING), or 0xFFFF for none. Empty when nothing is pending.
+  bytes pending_index = 5;
+  // handoff_placement_version is the placement version the pending handoffs were planned at.
+  uint64 handoff_placement_version = 6;
+}
+
+// AppTombstone is app-level and low frequency, so it is strongly consistent via Raft.
+// User-level tombstones stay in owner memory and never enter Raft.
+message AppTombstone {
+  string appkey = 1;
+  PurgeReason reason = 2;
+  int64 created_at_ms = 3;
+  int64 expire_at_ms = 4;
+  string operator = 5;
+}

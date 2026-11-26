@@ -34,6 +34,17 @@ from loadtests.common.locust_runtime import (
     local_worker_count,
     local_worker_index,
 )
+from utils.media_message import (
+    AUDIO_SUFFIXES,
+    IMAGE_SUFFIXES,
+    MediaFilePool,
+    default_authorization,
+    download_received_media,
+    normalize_message_type,
+    resolve_media_dir,
+    scene_media_block,
+    upload_then_send,
+)
 from utils.msync_client import MsyncClient
 
 
@@ -49,6 +60,14 @@ def _(parser):
     parser.add_argument("--user-start-index", type=int, default=1, help="用户编号起点，例如 100000 会从 yc100000 开始")
     parser.add_argument("--group-message", type=str, default="", help="群消息正文，空则使用 config 中默认")
     parser.add_argument("--group-message-multiplier", type=int, default=1, help="群消息正文重复倍数")
+    parser.add_argument(
+        "--message-type",
+        choices=("text", "image", "audio"),
+        default=None,
+        help="场景消息类型：text|image|audio；默认 text",
+    )
+    parser.add_argument("--media-image-dir", type=str, default="", help="图片目录（message_type=image）")
+    parser.add_argument("--media-audio-dir", type=str, default="", help="音频目录（message_type=audio）")
     parser.add_argument(
         "--group-message-bytes",
         type=int,
@@ -191,6 +210,9 @@ class GroupchatScenarioConfig:
     message_multiplier: int
     message_bytes: int
     message_pattern: str
+    message_type: str
+    media_image_dir: str
+    media_audio_dir: str
     send_schedule: tuple[tuple[float, int], ...]
     max_active_groups: int
     send_start_online_users: int
@@ -209,6 +231,34 @@ class GroupchatScenarioConfig:
     group_ids: tuple[str, ...]
     enable_receive_metrics: bool
     enable_ack_metrics: bool
+
+
+_MEDIA_POOL: MediaFilePool | None = None
+_MEDIA_POOL_KEY: tuple[str, str] | None = None
+_MEDIA_POOL_LOCK = threading.Lock()
+
+
+def _get_media_pool(cfg: GroupchatScenarioConfig) -> MediaFilePool:
+    global _MEDIA_POOL, _MEDIA_POOL_KEY
+    if cfg.message_type == "image":
+        key = ("image", cfg.media_image_dir)
+        if not cfg.media_image_dir:
+            raise RuntimeError("message_type=image 需要 --media-image-dir 或 scene media.image_dir")
+        with _MEDIA_POOL_LOCK:
+            if _MEDIA_POOL is None or _MEDIA_POOL_KEY != key:
+                _MEDIA_POOL = MediaFilePool(cfg.media_image_dir, IMAGE_SUFFIXES, kind="image")
+                _MEDIA_POOL_KEY = key
+            return _MEDIA_POOL
+    if cfg.message_type == "audio":
+        key = ("audio", cfg.media_audio_dir)
+        if not cfg.media_audio_dir:
+            raise RuntimeError("message_type=audio 需要 --media-audio-dir 或 scene media.audio_dir")
+        with _MEDIA_POOL_LOCK:
+            if _MEDIA_POOL is None or _MEDIA_POOL_KEY != key:
+                _MEDIA_POOL = MediaFilePool(cfg.media_audio_dir, AUDIO_SUFFIXES, kind="audio")
+                _MEDIA_POOL_KEY = key
+            return _MEDIA_POOL
+    raise RuntimeError(f"no media pool for message_type={cfg.message_type}")
 
 
 class ConnectKwargs(TypedDict):
@@ -680,6 +730,23 @@ def _load_runtime_scenario(environment) -> GroupchatScenarioConfig:
         enable_lz4_cli = bool(getattr(parsed, "enable_lz4_compression", False))
         disable_lz4_cli = bool(getattr(parsed, "disable_lz4_compression", False))
 
+        scene_media = scene_media_block(_CENTER.loc)
+        message_type = normalize_message_type(
+            str(getattr(parsed, "message_type", None) or "text"),
+            allowed=("text", "image", "audio"),
+            default="text",
+        )
+        media_image_dir = resolve_media_dir(
+            cli_value=getattr(parsed, "media_image_dir", ""),
+            scene_media=scene_media,
+            key="image_dir",
+        )
+        media_audio_dir = resolve_media_dir(
+            cli_value=getattr(parsed, "media_audio_dir", ""),
+            scene_media=scene_media,
+            key="audio_dir",
+        )
+
         if group_count < 1:
             raise RuntimeError("--group-count 必须 >= 1")
         if members_per_group < 1:
@@ -760,6 +827,9 @@ def _load_runtime_scenario(environment) -> GroupchatScenarioConfig:
             message_multiplier=message_multiplier,
             message_bytes=message_bytes,
             message_pattern=message_pattern,
+            message_type=message_type,
+            media_image_dir=media_image_dir,
+            media_audio_dir=media_audio_dir,
             send_schedule=send_schedule,
             max_active_groups=max_active_groups,
             send_start_online_users=send_start_online_users,
@@ -779,6 +849,8 @@ def _load_runtime_scenario(environment) -> GroupchatScenarioConfig:
             enable_receive_metrics=enable_receive_metrics,
             enable_ack_metrics=enable_ack_metrics,
         )
+        if message_type in ("image", "audio"):
+            _get_media_pool(_SCENARIO_CACHE)
         return _SCENARIO_CACHE
 
 
@@ -908,6 +980,40 @@ class GroupchatOnlineUser(User):
                     "group_id": self.group_id,
                 },
             )
+
+            def _on_content(from_user, to_user, content, msg_id):
+                self._enqueue_metric(
+                    "receive_content",
+                    context={
+                        "from": from_user,
+                        "to": to_user,
+                        "msg_id": msg_id,
+                        "content_type": getattr(content, "content_type_name", ""),
+                        "group_id": self.group_id,
+                    },
+                )
+                try:
+                    download_received_media(
+                        content,
+                        authorization=default_authorization(),
+                        on_metric=lambda name, rt, ctx, exc: self._enqueue_metric(
+                            name, response_time=rt, context=ctx, exception=exc
+                        ),
+                        metric_context={
+                            "from": from_user,
+                            "to": to_user,
+                            "msg_id": msg_id,
+                            "group_id": self.group_id,
+                        },
+                    )
+                except Exception as exc:
+                    self._enqueue_metric(
+                        "download_error",
+                        exception=exc,
+                        context={"from": from_user, "to": to_user, "msg_id": msg_id, "group_id": self.group_id},
+                    )
+
+            client.on_content_received = _on_content
         client.on_message_sent = lambda meta_id, target, kind: self._enqueue_metric(
             "sync_message_sent",
             context={"meta_id": meta_id, "target": target, "kind": kind, "user": self.username, "group_id": self.group_id},
@@ -1094,6 +1200,30 @@ class GroupchatOnlineUser(User):
             context={"group_id": self.group_id, "sender": self.username},
         )
 
+    def _send_group_message(self) -> None:
+        if self.cfg.message_type == "text":
+            self.client.send_group_message(self.group_id, self.cfg.message)
+            self._enqueue_metric(
+                "send_text",
+                context={"user": self.username, "group_id": self.group_id, "message_type": "text"},
+            )
+            return
+
+        pool = _get_media_pool(self.cfg)
+        file_path = pool.pick(int(self.user_idx or 1))
+        upload_then_send(
+            self.client,
+            chat_kind="groupchat",
+            target=self.group_id,
+            message_type=self.cfg.message_type,
+            file_path=file_path,
+            authorization=default_authorization(),
+            on_metric=lambda name, rt, ctx, exc: self._enqueue_metric(
+                name, response_time=rt, context=ctx, exception=exc
+            ),
+            metric_context={"user": self.username, "group_id": self.group_id, "file": file_path.name},
+        )
+
     def on_start(self):
         if self.is_surplus_user:
             return
@@ -1159,7 +1289,7 @@ class GroupchatOnlineUser(User):
 
         try:
             self._pace_sender_before_send()
-            self.client.send_group_message(self.group_id, self.cfg.message)
+            self._send_group_message()
             self._report_group_send_count()
         except Exception as exc:
             self._fire_event(
@@ -1171,3 +1301,4 @@ class GroupchatOnlineUser(User):
             return
 
         self._flush_metric_queue()
+

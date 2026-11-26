@@ -31,6 +31,17 @@ from loadtests.common.locust_runtime import (
     local_worker_count,
     local_worker_index,
 )
+from utils.media_message import (
+    AUDIO_SUFFIXES,
+    IMAGE_SUFFIXES,
+    MediaFilePool,
+    default_authorization,
+    download_received_media,
+    normalize_message_type,
+    resolve_media_dir,
+    scene_media_block,
+    upload_then_send,
+)
 from utils.msync_client import MsyncClient
 
 
@@ -60,6 +71,14 @@ def _(parser):
         default="repeat",
         help="message body pattern when --singlechat-message-bytes > 0",
     )
+    parser.add_argument(
+        "--message-type",
+        choices=("text", "image", "audio"),
+        default=None,
+        help="scene message type: text|image|audio; default text (or scene config)",
+    )
+    parser.add_argument("--media-image-dir", type=str, default="", help="local image directory for message_type=image")
+    parser.add_argument("--media-audio-dir", type=str, default="", help="local audio directory for message_type=audio")
     parser.add_argument("--enable-receive-metrics", action="store_true", help="enable receive/end-to-end metrics")
     parser.add_argument("--enable-ack-metrics", action="store_true", help="enable send_to_ack metrics")
     parser.add_argument("--enable-lz4-compression", action="store_true", help="force enable transport LZ4 compression")
@@ -130,6 +149,9 @@ class TcpSingleChatConfig:
     message_multiplier: int
     message_bytes: int
     message_pattern: str
+    message_type: str
+    media_image_dir: str
+    media_audio_dir: str
     app_key: str
     host: str
     port: int
@@ -144,6 +166,34 @@ class TcpSingleChatConfig:
     ntp_key: str
     enable_receive_metrics: bool
     enable_ack_metrics: bool
+
+
+_MEDIA_POOL: MediaFilePool | None = None
+_MEDIA_POOL_KEY: tuple[str, str] | None = None
+_MEDIA_POOL_LOCK = threading.Lock()
+
+
+def _get_media_pool(cfg: TcpSingleChatConfig) -> MediaFilePool:
+    global _MEDIA_POOL, _MEDIA_POOL_KEY
+    if cfg.message_type == "image":
+        key = ("image", cfg.media_image_dir)
+        if not cfg.media_image_dir:
+            raise RuntimeError("message_type=image 需要 --media-image-dir 或 scene media.image_dir")
+        with _MEDIA_POOL_LOCK:
+            if _MEDIA_POOL is None or _MEDIA_POOL_KEY != key:
+                _MEDIA_POOL = MediaFilePool(cfg.media_image_dir, IMAGE_SUFFIXES, kind="image")
+                _MEDIA_POOL_KEY = key
+            return _MEDIA_POOL
+    if cfg.message_type == "audio":
+        key = ("audio", cfg.media_audio_dir)
+        if not cfg.media_audio_dir:
+            raise RuntimeError("message_type=audio 需要 --media-audio-dir 或 scene media.audio_dir")
+        with _MEDIA_POOL_LOCK:
+            if _MEDIA_POOL is None or _MEDIA_POOL_KEY != key:
+                _MEDIA_POOL = MediaFilePool(cfg.media_audio_dir, AUDIO_SUFFIXES, kind="audio")
+                _MEDIA_POOL_KEY = key
+            return _MEDIA_POOL
+    raise RuntimeError(f"no media pool for message_type={cfg.message_type}")
 
 
 class TcpConnectKwargs(TypedDict):
@@ -379,6 +429,38 @@ def _load_runtime_scenario(environment) -> TcpSingleChatConfig:
         enable_lz4_cli = bool(getattr(parsed, "enable_lz4_compression", False))
         disable_lz4_cli = bool(getattr(parsed, "disable_lz4_compression", False))
 
+        scene_media = scene_media_block(_CENTER.loc)
+        cli_message_type = getattr(parsed, "message_type", None)
+        scene_message_type = ""
+        try:
+            scenes = _CENTER.loc.get("scenes") if isinstance(_CENTER.loc, dict) else None
+            if isinstance(scenes, list):
+                for item in scenes:
+                    if isinstance(item, dict) and str(item.get("type") or "").strip().lower() == "singlechat":
+                        scene_message_type = str(item.get("message_type") or "").strip()
+                        if not scene_media:
+                            media = item.get("media")
+                            if isinstance(media, dict):
+                                scene_media = dict(media)
+                        break
+        except Exception:
+            pass
+        message_type = normalize_message_type(
+            str(cli_message_type or scene_message_type or "text"),
+            allowed=("text", "image", "audio"),
+            default="text",
+        )
+        media_image_dir = resolve_media_dir(
+            cli_value=getattr(parsed, "media_image_dir", ""),
+            scene_media=scene_media,
+            key="image_dir",
+        )
+        media_audio_dir = resolve_media_dir(
+            cli_value=getattr(parsed, "media_audio_dir", ""),
+            scene_media=scene_media,
+            key="audio_dir",
+        )
+
         if user_count < 1:
             raise RuntimeError("--singlechat-user-count or -u/--users must be >= 1")
         if user_start_index < 1:
@@ -418,6 +500,9 @@ def _load_runtime_scenario(environment) -> TcpSingleChatConfig:
             message_multiplier=message_multiplier,
             message_bytes=message_bytes,
             message_pattern=message_pattern,
+            message_type=message_type,
+            media_image_dir=media_image_dir,
+            media_audio_dir=media_audio_dir,
             app_key=lc.app_key,
             host=host,
             port=port,
@@ -433,6 +518,8 @@ def _load_runtime_scenario(environment) -> TcpSingleChatConfig:
             enable_receive_metrics=enable_receive_metrics,
             enable_ack_metrics=enable_ack_metrics,
         )
+        if message_type in ("image", "audio"):
+            _get_media_pool(_SCENARIO_CACHE)
         return _SCENARIO_CACHE
 
 
@@ -543,6 +630,34 @@ class TcpSingleChatUser(User):
                 "receive_chat",
                 context={"from": from_user, "to": to_user, "msg_id": msg_id, "text_len": len(text or "")},
             )
+
+            def _on_content(from_user, to_user, content, msg_id):
+                self._enqueue_metric(
+                    "receive_content",
+                    context={
+                        "from": from_user,
+                        "to": to_user,
+                        "msg_id": msg_id,
+                        "content_type": getattr(content, "content_type_name", ""),
+                    },
+                )
+                try:
+                    download_received_media(
+                        content,
+                        authorization=default_authorization(),
+                        on_metric=lambda name, rt, ctx, exc: self._enqueue_metric(
+                            name, response_time=rt, context=ctx, exception=exc
+                        ),
+                        metric_context={"from": from_user, "to": to_user, "msg_id": msg_id},
+                    )
+                except Exception as exc:
+                    self._enqueue_metric(
+                        "download_error",
+                        exception=exc,
+                        context={"from": from_user, "to": to_user, "msg_id": msg_id},
+                    )
+
+            client.on_content_received = _on_content
         client.on_message_sent = lambda meta_id, target, kind: self._enqueue_metric(
             "sync_message_sent",
             context={"meta_id": meta_id, "target": target, "kind": kind, "user": self.username, "peer": self.peer},
@@ -670,6 +785,30 @@ class TcpSingleChatUser(User):
         self._last_online_users_report_second = elapsed_bucket
         self._fire_event("online_users", response_time=float(current_online_users), context=context)
 
+    def _send_once(self) -> None:
+        if self.cfg.message_type == "text":
+            self.client.send_message(self.peer, self.cfg.message)
+            self._enqueue_metric(
+                "send_text",
+                context={"user": self.username, "peer": self.peer, "message_type": "text"},
+            )
+            return
+
+        pool = _get_media_pool(self.cfg)
+        file_path = pool.pick(int(self.user_idx or 1))
+        upload_then_send(
+            self.client,
+            chat_kind="chat",
+            target=self.peer,
+            message_type=self.cfg.message_type,
+            file_path=file_path,
+            authorization=default_authorization(),
+            on_metric=lambda name, rt, ctx, exc: self._enqueue_metric(
+                name, response_time=rt, context=ctx, exception=exc
+            ),
+            metric_context={"user": self.username, "peer": self.peer, "file": file_path.name},
+        )
+
     def on_start(self):
         if self.is_surplus_user:
             return
@@ -732,9 +871,10 @@ class TcpSingleChatUser(User):
 
         try:
             self._pace_before_send()
-            self.client.send_message(self.peer, self.cfg.message)
+            self._send_once()
         except Exception as exc:
             self._fire_event("send_error", exception=exc, context={"user": self.username, "peer": self.peer})
             self._disconnect()
             return
         self._flush_metric_queue()
+

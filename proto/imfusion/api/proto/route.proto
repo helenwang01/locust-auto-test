@@ -1,0 +1,713 @@
+syntax = "proto3";
+
+// Node-to-node routing and delivery contract for connection-route.
+// Spec: .kiro/specs/connection-route/detailed-design/11-protobuf.md §2
+//
+// Everything here is wire format only: it NEVER enters the Raft log or snapshots.
+// Dependency direction (one way, no cycles):
+//   route.v1 -> gateway.v1   (QoS>=1 delivers strongly typed client pushes)
+//   route.v1 -> raft.v1      (reuses the frozen PurgeReason numbering)
+// gateway.v1 and raft.v1 MUST NOT depend on route.v1.
+package easemob.imfusion.route.v1;
+
+import "api/proto/gateway.proto";
+import "api/proto/raft.proto";
+
+option go_package = "github.com/easemob/easemob-im-fusion/api/proto/gen/go/route/v1;routev1";
+
+// RouteBinding is the per-user routing record: which connection node holds a connection.
+// Kept in owner memory and reported over gRPC; never persisted.
+message RouteBinding {
+  string node_id = 1;  // foreign key into raft RingMember.node_id
+  string conn_id = 2;  // same identifier as DeliverTarget.conn_id (single connection id)
+  string device = 3;
+  int64 bound_at_ms = 4;
+  // Capability bits negotiated on the connection, a bitwise OR of constants.ConnFlag*.
+  // Plural because it is a set; see 11-protobuf.md §0.3.1.
+  int64 capabilities = 5;
+  uint64 node_incarnation = 6;
+  // user_key is the normalised placement identity, "{org}#{app}_{username}".
+  //
+  // Required on every report. A report is a flat list of bindings, so without it the
+  // owner cannot tell which user each entry belongs to — the identity is only implicit
+  // in ResolveResponse, where it is the map key.
+  string user_key = 7;
+  // conn_gen orders two connections of one device (signaling-placement correctness C1.4).
+  // Assigned by the owner the first time it applies the binding — (the slot's ownership
+  // epoch at that owner, the owner's sequence) — returned in ReportResponse.assigned, and
+  // carried by the reporter from then on so a later owner keeps the same order. Zero means
+  // not yet assigned. The larger generation is the newer connection; the other is kicked.
+  uint64 conn_gen_epoch = 8;
+  uint64 conn_gen_seq = 9;
+}
+
+// PushPriority is a delivery-layer scheduling hint; clients never see it.
+// Zero value is UNSPECIFIED and receivers MUST treat it as MEDIUM.
+enum PushPriority {
+  PUSH_PRIORITY_UNSPECIFIED = 0;
+  PUSH_PRIORITY_HIGH = 1;
+  PUSH_PRIORITY_MEDIUM = 2;
+  PUSH_PRIORITY_LOW = 3;
+}
+
+// DeliverStatus is the per-target outcome, and also the owner-side rejection
+// reason for Resolve / Report.
+//
+// The retryable values exist to keep one rule enforceable: an unusable view must
+// never be reported as a definitive answer. An empty binding list is only meaningful
+// alongside ResolveResponse.complete: with complete=true it means the user has no
+// registered routable connection in that view, and with complete=false it means
+// nothing at all. Anything that merely means "I cannot answer yet" MUST use a
+// distinct status instead of an empty result.
+enum DeliverStatus {
+  DELIVER_STATUS_UNSPECIFIED = 0;
+  // The frame was accepted for writing to the connection. It says nothing about the
+  // client having received it: there is no client acknowledgement in this response,
+  // and the socket can close between the enqueue and the write. Callers MUST NOT
+  // report it to a sender as delivery confirmation.
+  DELIVER_STATUS_DELIVERED = 1;
+  DELIVER_STATUS_NOT_FOUND = 2;    // stale route: the target node has no such connection
+  DELIVER_STATUS_DROPPED = 3;      // slow consumer; the node MUST also send a ResyncNotice
+  // There was a DELIVER_STATUS_STALE_EPOCH here, superseded by
+  // DELIVER_STATUS_STALE_PLACEMENT: a topology_hash mismatch only proves the two
+  // views differ, not which is older, so it cannot drive a retry decision on its
+  // own. Deleted outright rather than frozen at its number -- this protocol is
+  // unpublished, so numbers stay contiguous.
+  DELIVER_STATUS_EXPIRED = 4;      // header.delivery.expires_at_ms already passed
+
+  // Retryable: the caller's placement_version is older than the owner's. The
+  // caller recomputes the ring and retries once.
+  DELIVER_STATUS_STALE_PLACEMENT = 5;
+  // Retryable: the owner's own view is older than the caller's, so it cannot
+  // yet confirm ownership. NOT an empty result.
+  DELIVER_STATUS_PLACEMENT_NOT_READY = 6;
+  // Retryable: the owner is still warming up its directory. NOT an empty result;
+  // returning an empty list here would let a live user be treated as absent.
+  DELIVER_STATUS_WARMING = 7;
+  // Retryable: warmup timed out with incomplete coverage AND no binding was
+  // found, so "absent" cannot be distinguished from "not yet reported".
+  // ResolveResponse.missing_nodes lists the connection nodes still outstanding.
+  //
+  // Incomplete coverage WITH a binding is not this status: it is READY with
+  // complete=false, because what was found is usable while what is absent is still
+  // unknown.
+  DELIVER_STATUS_PARTIAL = 8;
+  // Not retryable against this node: the receiver computed a different owner for
+  // this user and refuses to act. The caller MUST refresh its member view and
+  // re-report rather than retrying blindly.
+  //
+  // It catches a caller aimed at the wrong owner and an owner acting on a view it has
+  // already replaced. It does NOT prove that only one node considers itself the
+  // owner: during a topology change two owners on different views can each agree with
+  // whichever caller reached them. Exclusive operations therefore need an authority
+  // grant, not this check.
+  DELIVER_STATUS_NOT_OWNER = 9;
+}
+
+// DeliveryScope selects which of a user's devices receive a push.
+//
+// The business layer only knows its own device: it holds one conn_id and one
+// device, and it can neither enumerate the user's other devices nor should it try
+// (that requires the owner directory, which is the routing layer's job). So the
+// audience is declared, and the routing layer resolves it against the binding set.
+enum DeliveryScope {
+  // Treated as ALL_DEVICES, so existing callers keep their behaviour.
+  DELIVERY_SCOPE_UNSPECIFIED = 0;
+  // Only the originating connection. Used for request replies and echoing state
+  // back to the device that acted.
+  //
+  // Matched by conn_id, exactly. During a takeover the same device can briefly
+  // hold two connections, and a reply has to reach the one that asked; matching
+  // by device could deliver it to the connection that is being torn down, which
+  // loses the reply.
+  DELIVERY_SCOPE_SELF_DEVICE = 1;
+  // Every online connection of the user, including the originator. Normal message
+  // delivery.
+  DELIVERY_SCOPE_ALL_DEVICES = 2;
+  // Every online connection except those on the originating device. Multi-device
+  // sync: "this device did X, tell my other devices".
+  //
+  // Excluded by device, not by conn_id. During a takeover the older connection on
+  // the same device would otherwise qualify as an "other device", and the same
+  // physical device would receive its own sync message — a duplicate the user can
+  // see.
+  DELIVERY_SCOPE_OTHER_DEVICES = 3;
+}
+
+// DeliveryOrigin identifies the connection a push originates from.
+//
+// Required for SELF_DEVICE and OTHER_DEVICES. A missing origin MUST be rejected
+// rather than silently downgraded to ALL_DEVICES: downgrading turns "tell only my
+// other devices" into "tell everyone including me", which loops the message back
+// to its sender.
+message DeliveryOrigin {
+  string conn_id = 1;  // required for SELF_DEVICE
+  string device = 2;   // required for OTHER_DEVICES
+}
+
+message DeliverTarget {
+  string appkey = 1;
+  string user = 2;
+  string device = 3;
+  string conn_id = 4;
+}
+
+// DeliverResult carries conn_id explicitly so callers never rely on implicit index alignment
+// with the request targets when handling partial failures.
+message DeliverResult {
+  string conn_id = 1;
+  DeliverStatus status = 2;
+}
+
+message DeliverPushRequest {
+  repeated DeliverTarget targets = 1;
+  // One encoded first-layer frame. message_type is the discriminator, so a receiver reads it with
+  // BaseMessage and then unmarshals these same bytes as the concrete push type.
+  //
+  // Whether the receiving node may forward the bytes untouched is decided by qos, not by a wire
+  // shape: with PUSH_QOS_AT_MOST_ONCE the frame goes to the socket as-is, while at-least-once
+  // requires the node to unmarshal, stamp header.delivery.seq for that connection, and re-encode —
+  // seq is monotonic per connection and only the node holding the socket knows the watermark, so
+  // one prepared frame cannot be correct for two connections.
+  bytes frame = 2;
+  easemob.imfusion.gateway.v1.MessageType message_type = 3;  // queue selection / metrics
+  PushPriority priority = 4;
+  uint64 topology_hash = 5;
+  string from_node = 6;
+  // Delivery guarantee. With PUSH_QOS_AT_LEAST_ONCE the frame branch MUST NOT be used.
+  easemob.imfusion.gateway.v1.PushQoS qos = 7;
+  // placement_version of the caller's view. The receiver compares it for
+  // ordering; topology_hash alone cannot tell which view is newer.
+  uint64 placement_version = 8;
+  // expires_at_ms is a hard deadline, duplicated from header.delivery so the receiving
+  // node can drop an expired frame without decoding the body.
+  //
+  // Dropping is the intended outcome, not a failure: a ringing invite delivered late is
+  // worse than one dropped, because the callee's device would ring for a call that no
+  // longer exists.
+  int64 expires_at_ms = 9;
+}
+
+message DeliverPushResponse {
+  repeated DeliverResult results = 1;
+}
+
+message DeliverChannelPushRequest {
+  string channel_key = 1;  // server namespace: appkey|<id>
+  // One encoded first-layer frame; see DeliverPushRequest.payload for the qos rule.
+  bytes frame = 2;
+  easemob.imfusion.gateway.v1.MessageType message_type = 3;
+  PushPriority priority = 4;
+  uint64 topology_hash = 5;
+  string from_node = 6;
+  easemob.imfusion.gateway.v1.PushQoS qos = 7;
+  uint64 placement_version = 8;
+  // exclude_device drops connections on this device from the fan-out, which is how a
+  // sender avoids receiving its own broadcast.
+  //
+  // Matched by device rather than connection id: during a takeover the same device can
+  // briefly hold two connections, and excluding only one of them would let the same
+  // physical device receive its own broadcast.
+  string exclude_device = 9;
+  int64 expires_at_ms = 10;
+}
+
+message DeliverChannelPushResponse {
+  // Counts, not flags: named so a caller cannot read them as booleans.
+  int32 delivered_count = 1;
+  int32 dropped_count = 2;
+}
+
+message KickRequest {
+  repeated DeliverTarget targets = 1;
+  easemob.imfusion.raft.v1.PurgeReason reason = 2;
+  // Kick is one of the operations the owner MUST gate on strict equality with
+  // its own placement_version, alongside ban, delete-user and device-limit
+  // arbitration. These are poorly idempotent and their failure modes are severe
+  // (a missed kick leaves two devices online; a missed delete leaves a removed
+  // user reachable), so "close enough" ordering is not acceptable for them.
+  uint64 placement_version = 3;
+}
+
+message KickResponse {
+  int32 kicked_count = 1;
+}
+
+message PurgeAppRequest {
+  string appkey = 1;
+  easemob.imfusion.raft.v1.PurgeReason reason = 2;
+}
+
+message PurgeAppResponse {
+  int32 purged_connection_count = 1;
+}
+
+// Connection node -> owner reporting. The connection node is the source of truth;
+// the owner directory is only an index.
+message ReportDeltaRequest {
+  string from_node = 1;
+  repeated RouteBinding added = 2;
+  repeated RouteBinding removed = 3;
+  uint64 placement_version = 4;
+  // report_seq orders this node's reports at the owner. Monotonic per reporting
+  // process and never reused; node_id is unique per process instance, so the owner
+  // needs no separate incarnation to tell one stream from the next.
+  //
+  // Required, and MUST be > 0. Without it a full report that was delayed in flight
+  // overwrites the newer state the owner already applied: the full report replaces
+  // everything the source previously claimed, so an old snapshot silently deletes
+  // connections that were established after it was taken and revives ones that were
+  // closed. Ordering cannot be recovered from placement_version, which does not
+  // change between reports.
+  //
+  // A receiver MUST reject 0 rather than treat it as "unspecified": accepting the
+  // default would let a node that does not implement ordering bypass the check.
+  uint64 report_seq = 5;
+}
+
+// ReportFull replaces everything the sending connection node previously reported
+// to this owner. Full replacement is required rather than a delta because only a
+// full snapshot expresses "I no longer hold this connection" — a delta cannot,
+// since it does not know what to remove. That is why topology changes trigger a
+// full re-report rather than incremental updates.
+message ReportFullRequest {
+  string from_node = 1;
+  uint64 topology_hash = 2;
+  repeated RouteBinding bindings = 3;
+  // placement_version the report was computed against. The owner counts a
+  // connection node as covered only once it has reported at the owner's current
+  // version; that count is the warmup coverage ratio.
+  uint64 placement_version = 4;
+  // report_seq orders this node's reports at the owner; see ReportDeltaRequest.
+  // Required, and MUST be > 0.
+  //
+  // It is assigned under the same lock that drains the pending delta buffer, so the
+  // snapshot and the sequence describe one instant: every delta below it is already
+  // contained in these bindings, and every delta above it applies on top of them.
+  uint64 report_seq = 5;
+}
+
+message ReportResponse {
+  // Owners reject reports computed against the wrong view. NOT_OWNER means the
+  // receiver does not consider itself this user's owner and the reporter must
+  // refresh its member view.
+  DeliverStatus status = 1;
+  uint64 placement_version = 2;
+  // applied_report_seq is the highest report_seq from this source that the owner has
+  // applied. The reporter uses it to detect that a report was refused as stale
+  // instead of assuming its own counter is authoritative at the owner.
+  uint64 applied_report_seq = 3;
+  // assigned echoes the reported bindings with the generation the owner holds for them, so
+  // the reporter can carry it in later reports (RouteBinding.conn_gen_*).
+  repeated RouteBinding assigned = 4;
+}
+
+// Node -> leader heartbeat. Never written to the Raft log; the leader writes one entry
+// only when member state actually changes.
+//
+// Writing heartbeats into Raft would be roughly 20 entries/s at N=100 and 5s
+// intervals - about 1.7M log entries a day, all of it noise. Keeping liveness in
+// leader memory is what makes the steady-state Raft write rate 0.
+message RingHeartbeatRequest {
+  string node_id = 1;
+  uint64 incarnation = 2;
+  string grpc_addr = 3;
+  uint32 ring_version = 4;             // topology CONTRACT version
+  uint64 last_seen_topology_hash = 5;  // member set CONTENT hash
+  // Highest placement_version this node has ever observed.
+  //
+  // This is how the monotonic counter survives total loss of Raft state: a new
+  // leader collects the reported values during its grace period and starts from
+  // max + 1. It needs no external store, and it works as long as any one
+  // existing node is still alive - which it must be, since otherwise there is no
+  // in-flight traffic whose fencing could be violated.
+  uint64 last_seen_placement_version = 6;
+  // A member self-declares its capabilities and capacity; the leader records them.
+  // The leader has no other way to know whether a node is a ring candidate, since
+  // that follows from the owner capability.
+  //
+  // Refreshed on every heartbeat because a restart under the same node id can change
+  // them, and because a config change should take effect without operator action.
+  repeated easemob.imfusion.raft.v1.NodeKind kinds = 7;
+  // weight is STATIC machine capacity. It participates in placement, so a change is
+  // a genuine rebalance and is reflected in the topology hash.
+  uint32 weight = 8;
+  string az = 9;
+  // leaving marks the final heartbeat a member sends while shutting down.
+  //
+  // It exists because a graceful Leave can only be applied by the leader, and a member is
+  // usually not the leader: without this, a rolling restart leaves the departing node LIVE in
+  // the ring until the leader's fence timeout expires (fencing_threshold × heartbeat interval),
+  // and every user owned by it is unroutable for that whole window while the node is already
+  // gone. Carried on the heartbeat rather than as a new RPC because the heartbeat already
+  // knows how to find the leader: it walks the placement endpoints and treats
+  // FailedPrecondition as "not this one".
+  //
+  // The leader applies the same LEAVING transition it would apply for a local Leave, so there
+  // is one code path and one writer.
+  bool leaving = 10;
+  // unreachable lists node ids this member failed to reach since its previous heartbeat.
+  //
+  // It is evidence, not a decision: the leader fences a reported node only when its own
+  // record for that node is already stale, so a single reporter -- or a stale report from a
+  // node that was itself partitioned -- cannot remove a member that is still heartbeating the
+  // leader fine. What it buys is latency: the reporter is usually the first to find out, and
+  // without it the leader waits out the full fence timeout even though a peer already knows
+  // the node is gone.
+  repeated string unreachable = 11;
+  // storage_catching_up declares that this member's replicated store is not yet complete, so it
+  // must not be counted as an in-sync replica or become a storage primary.
+  //
+  // The polarity is deliberate. False — the zero value — means "usable", so a member that does not
+  // set the field at all keeps serving: a bool defaulting to "not ready" would take every node out
+  // of the ring the moment one side of a rolling upgrade spoke the older contract, which is a
+  // cluster-wide outage produced by adding a field.
+  //
+  // Self-declared because only the node holding the data knows whether it has all of it. The leader
+  // records it and commits the resulting state; it has no way to verify the claim, and a leader that
+  // guessed would either strand a healthy node outside the ring or admit an empty one into it.
+  bool storage_catching_up = 12;
+  // timing_fingerprint hashes the timing parameters both pools must share
+  // (report.full_interval, heartbeat.*, isolation.*). The leader compares it with its
+  // own and warns on a mismatch: these values are never exchanged otherwise, and a
+  // divergence fails silently (coverage expiring while reports are on time, a node
+  // judged differently by each side). Zero means "not sent" and is not compared. It is
+  // advisory and never rejects a heartbeat, so these values can be changed with a
+  // rolling restart.
+  uint64 timing_fingerprint = 13;
+  // prepared_placement_version is the highest placement version at which this owner's directory
+  // is fully covered (every expected connection node reported). The leader activates a planned
+  // slot handoff to this node once it reaches the version the handoff was planned at
+  // (signaling-placement correctness C1.2). Zero for a node without a directory.
+  uint64 prepared_placement_version = 14;
+}
+
+message RingHeartbeatResponse {
+  uint64 topology_hash = 1;
+  bool need_reregister = 2;
+  uint64 placement_version = 3;
+}
+
+// RingMembershipSnapshot is the complete placement view delivered to conn-only
+// nodes. A snapshot is authoritative as a whole: consumers must never merge it
+// with an older member list. The message is also used by the relist RPC after a
+// watch disconnect or version jump.
+message RingMembershipSnapshot {
+  repeated easemob.imfusion.raft.v1.RingMember members = 1;
+  uint64 topology_hash = 2;
+  uint64 placement_version = 3;
+  // slot_assignment is copied from the active ring snapshot so conn-only nodes resolve
+  // owners from the same table as owners do.
+  easemob.imfusion.raft.v1.SlotAssignment slot_assignment = 4;
+}
+
+message RingMembershipSnapshotRequest {
+  uint64 last_seen_topology_hash = 1;
+  uint64 last_seen_placement_version = 2;
+}
+
+message ResolveRequest {
+  string appkey = 1;
+  repeated string users = 2;
+  uint64 topology_hash = 3;
+  uint64 placement_version = 4;
+}
+
+// UserBindings is one user's bindings in a resolve answer.
+//
+// Repeated rather than a map keyed by user: a map has no defined order, so two nodes answering the
+// same request produce different byte sequences, which makes responses harder to compare in logs
+// and impossible to hash for caching.
+message UserBindings {
+  string user_key = 1;
+  repeated RouteBinding items = 2;
+}
+
+message ResolveResponse {
+  repeated UserBindings bindings = 1;
+  DeliverStatus status = 2;  // WARMING / PARTIAL / STALE_PLACEMENT / NOT_OWNER are retryable
+  // missing_nodes lists the connection nodes that have not yet reported at the
+  // owner's current placement_version. Populated whenever complete is false --
+  // including the case where bindings were found -- so a caller can probe those few
+  // nodes directly for a definitive answer instead of retrying blindly.
+  repeated string missing_nodes = 3;
+  uint64 placement_version = 4;
+  // complete says whether the binding set is the whole set.
+  //
+  // It is separate from status because "I found something" and "I found everything"
+  // are different claims, and only the second one licenses a conclusion about what is
+  // absent. Filtering a scope out of an incomplete set does not make it complete: a
+  // hit on one device says nothing about the devices whose connection node has not
+  // reported. A caller MUST NOT treat an incomplete answer as evidence that a user,
+  // or any device of that user, is offline; it may deliver to what it was given and
+  // MUST mark the outcome degraded.
+  //
+  // Required from any node that sets bindings. STATUS_READY with complete=false is a
+  // normal answer, not a contradiction.
+  bool complete = 5;
+}
+
+// Owner-forward mode (09-delivery-modes.md): the payload travels with the request.
+//
+// The owner performs the delivery here, so it also applies the scope filter. In
+// caller-direct mode the caller applies the same filter to the bindings Resolve
+// returned. Both call one shared implementation: two copies would drift, and the
+// symptom of drift is "multi-device sync occasionally loops back to the sender",
+// which is very hard to trace.
+//
+// Resolve itself is deliberately scope-free, so its result stays cacheable by
+// user key alone and the cache hit rate does not depend on the audience.
+message DeliverToUserRequest {
+  string appkey = 1;
+  repeated string users = 2;
+  // One encoded first-layer frame; see DeliverPushRequest.frame for the qos rule.
+  bytes frame = 3;
+  easemob.imfusion.gateway.v1.MessageType message_type = 4;
+  PushPriority priority = 5;
+  uint64 topology_hash = 6;
+  string from_node = 7;
+  easemob.imfusion.gateway.v1.PushQoS qos = 8;
+  uint64 placement_version = 9;
+  DeliveryScope scope = 10;
+  // origin is required when scope is SELF_DEVICE or OTHER_DEVICES.
+  DeliveryOrigin origin = 11;
+
+  // offline carries the durable fallback. Absent means this push has no offline semantics, which is
+  // the signalling case.
+  //
+  // It travels with the delivery rather than in a second RPC because the owner is the only node that
+  // can decide it: the enqueue threshold compares the delivery result against the recipient's device
+  // roster, and both of those live here. A caller-side decision would need the roster shipped to the
+  // caller and would still race the delivery it is deciding about.
+  OfflineFallback offline = 12;
+}
+
+// OfflineFallback is what the owner should do for devices that did not receive the push.
+message OfflineFallback {
+  // stored_body is the second-layer body a device will receive when it fetches the queue. Empty means
+  // do not queue.
+  bytes stored_body = 1;
+  // event_body is the payload for the third-party push service. Empty means do not notify.
+  bytes event_body = 2;
+  // request_id makes the enqueue idempotent; required when stored_body is set.
+  string request_id = 3;
+  // expires_at_ms caps the entry's lifetime. The owner takes the earlier of this and the configured
+  // retention for the channel kind, because an invite that has stopped ringing must not be delivered
+  // just because the bucket allows a week.
+  int64 expires_at_ms = 4;
+  // msg_id is the identity the caller already stamped on the realtime frame.
+  //
+  // Carried here because the two copies of a message must share one identity, and the frame is built
+  // before the enqueue: a queue-assigned id could never appear in it. Without this, a device that
+  // received the push in realtime and later fetches the queue — which it will, because the entry was
+  // kept for a DIFFERENT device that missed it — sees a second message with no way to tell it is the
+  // one already handled.
+  //
+  // Empty lets the owner assign one, which is correct only when no realtime frame carries it.
+  string msg_id = 5;
+}
+
+// OfflineOutcome reports what the owner did with the fallback.
+message OfflineOutcome {
+  // stored reports that the entry is durable on every in-sync replica. NOT "the client has it".
+  bool stored = 1;
+  // notified reports that the event reached the Kafka producer. NOT "the user was notified".
+  bool notified = 2;
+  // msg_id is the entry's identity and the client's deduplication key, preserved from routing.
+  string msg_id = 3;
+  uint64 queue_seq = 4;
+  // message explains a failure of the offline path. A failed enqueue is reported here AND as a
+  // non-OK status, because the realtime delivery may well have succeeded — the two are separate
+  // outcomes and collapsing them would hide one of them.
+  string message = 5;
+}
+
+// DeliverToUserResponse is the owner-forward result.
+//
+// It has its own message rather than reusing DeliverPushResponse because it reports one thing that a
+// node-to-node delivery cannot: what happened on the offline path. Folding an offline outcome into the
+// shared response would leave it meaningless on every DeliverPush, and a field that is meaningless
+// half the time gets read as zero the other half.
+message DeliverToUserResponse {
+  repeated DeliverResult results = 1;
+  // offline is absent when the request carried no fallback.
+  OfflineOutcome offline = 2;
+  // status is the same ladder Resolve answers with, and for the same reason: an empty results list
+  // must never be the way a warming or non-owner node answers, because empty reads as "this user has
+  // no reachable device" and the caller acts on that immediately.
+  //
+  // In band rather than as a gRPC error code so the retry decision stays machine-readable. A caller
+  // that has to parse an error string to learn whether to recompute the owner will eventually get it
+  // wrong, and the failure mode is a message dropped during every topology change.
+  DeliverStatus status = 3;
+  // placement_version is the owner's own view, which is what the caller needs to recompute against
+  // when status says the two disagree.
+  uint64 placement_version = 4;
+  // True when the directory or delivery result is incomplete. Never infer offline
+  // from zero results while this is set. On RPC failure this response is carried
+  // in google.rpc.Status.details, preserving partial delivery outcomes remotely.
+  bool degraded = 5;
+}
+
+// FetchOfflineRequest asks the owner for a page of a device's queue.
+//
+// Sent by the connection node on behalf of a client. It is an owner-side RPC because the queue lives
+// with the recipient's placement key, which makes the owner the storage primary: the read is local
+// there and would be a remote read anywhere else.
+message FetchOfflineRequest {
+  string appkey = 1;
+  string user = 2;
+  string device = 3;
+  easemob.imfusion.gateway.v1.ChannelType channel_type = 4;
+  // from_cursor is the position the device acknowledges having consumed. Advancing the cursor is a
+  // side effect of asking for what comes after it.
+  uint64 from_cursor = 5;
+  int32 limit = 6;
+  uint64 topology_hash = 7;
+  uint64 placement_version = 8;
+  string from_node = 9;
+}
+
+message FetchOfflineResponse {
+  // status reuses the delivery status ladder the directory already answers with: a warming or
+  // non-owner node must not return an empty page, because an empty page reads as "this user has
+  // nothing waiting" — and that is a wrong answer the client acts on immediately.
+  DeliverStatus status = 1;
+  repeated easemob.imfusion.gateway.v1.OfflineEntryView entries = 2;
+  uint64 next_cursor = 3;
+  bool has_more = 4;
+  bool truncated = 5;
+}
+
+// RouteDelivery is the data plane: it delivers to a node that is already known.
+// ---------------------------------------------------------------------------
+// Partition routing (06-group-limits-priority.md 2.6).
+//
+// Business state that must live on exactly one node -- a call's member list, for instance -- is
+// placed on the same ring users are placed on. The routing layer offers "hand this opaque payload
+// to the owner of this opaque key" and nothing more: it does not interpret the key and never
+// unmarshals the payload. Without a single owner, signals for one call landing on different nodes
+// would each maintain their own incompatible member list.
+//
+// The mechanism already existed and was already business-agnostic: HashUserKey is
+// xxhash.Sum64String, so Locate("call:abc") works with no change to the ring. Only the name said
+// "user".
+//
+// Three invariants carry over from user placement and are not optional:
+//
+//   - The owner self-checks Locate(key) == self and returns NOT_OWNER otherwise. Without it, a view
+//     disagreement lets two nodes both believe they hold the call, splitting its state silently.
+//     This is the only check that catches owner-versus-owner divergence.
+//   - When placement is not ready, return a retryable status. Never guess a node: a wrong answer is
+//     far more dangerous than "cannot answer yet".
+//   - placement_version travels with the request so the receiver can detect a stale caller.
+// ---------------------------------------------------------------------------
+
+message InvokePartitionRequest {
+  string appkey = 1;
+  // Opaque dispatch key, equivalent to a gRPC service name (for example "call"). The routing layer
+  // finds the handler registered under it without understanding what it means.
+  string namespace = 2;
+  // Opaque placement key (for example "call:abc"). owner = Locate(key), the same ring users use.
+  string key = 3;
+  // Second-layer body: one message from the body.v1 family, marshalled. The routing layer never
+  // unmarshals it. Named body, never frame: a frame is an encoded first-layer message, and decoding
+  // one as the other succeeds and yields an empty message instead of an error.
+  bytes body = 4;
+  uint64 placement_version = 5;
+  string from_node = 6;
+}
+
+message InvokePartitionResponse {
+  // Business reply, likewise a body.v1 family message and never unmarshalled by the routing layer.
+  bytes body = 1;
+  DeliverStatus status = 2;
+}
+
+service RouteDelivery {
+  rpc DeliverPush(DeliverPushRequest) returns (DeliverPushResponse);
+  rpc DeliverChannelPush(DeliverChannelPushRequest) returns (DeliverChannelPushResponse);
+  rpc Kick(KickRequest) returns (KickResponse);
+  rpc PurgeApp(PurgeAppRequest) returns (PurgeAppResponse);
+}
+
+// RouteDirectory maintains the owner-side user directory.
+service RouteDirectory {
+  rpc ReportDelta(ReportDeltaRequest) returns (ReportResponse);
+  rpc ReportFull(ReportFullRequest) returns (ReportResponse);
+  rpc Resolve(ResolveRequest) returns (ResolveResponse);
+  rpc DeliverToUser(DeliverToUserRequest) returns (DeliverToUserResponse);
+  // FetchOffline serves a page of a device's offline queue. The connection node calls it on behalf of
+  // a client; the owner answers from its local store.
+  rpc FetchOffline(FetchOfflineRequest) returns (FetchOfflineResponse);
+}
+
+// Trusted connection facts, sent only by conn nodes over the authenticated peer channel.
+// Success means the business consumer durably accepted the event, not that grace expired.
+message RecordDeviceOfflineRequest {
+  string org = 1;
+  string app = 2;
+  string user = 3;
+  string device = 4;
+  string conn_id = 5;
+  int64 received_at_ms = 6;
+  uint64 placement_version = 7;
+}
+
+message RecordDeviceOfflineResponse {
+  DeliverStatus status = 1;
+}
+
+service RouteConnectionLifecycle {
+  rpc RecordDeviceOffline(RecordDeviceOfflineRequest) returns (RecordDeviceOfflineResponse);
+}
+
+// RoutePartition locates the owner of an opaque key and hands the call to it. Kept separate from
+// RouteDelivery because it is not a delivery: its payload is business state, not a client frame.
+service RoutePartition {
+  rpc InvokePartition(InvokePartitionRequest) returns (InvokePartitionResponse);
+}
+
+service RingMembership {
+  rpc RingHeartbeat(RingHeartbeatRequest) returns (RingHeartbeatResponse);
+  // GetRingMembershipSnapshot is the relist path. A caller must treat an
+  // unavailable response as "no usable view", never as an empty ring.
+  rpc GetRingMembershipSnapshot(RingMembershipSnapshotRequest) returns (RingMembershipSnapshot);
+  // WatchRingMembership sends complete snapshots. The server may keep the
+  // stream open while the view is unchanged; clients reconnect and relist.
+  rpc WatchRingMembership(RingMembershipSnapshotRequest) returns (stream RingMembershipSnapshot);
+}
+
+// ProbeRequest asks a peer data plane node whether it is alive and what view it holds.
+//
+// It exists for one purpose: third-party arbitration before a node isolates itself
+// (design §7.3). A node whose heartbeats to the leader keep failing cannot tell
+// "I am cut off from the network" from "the control plane is unreachable" on its own,
+// and the two call for opposite actions -- shed every connection, or keep serving. Asking
+// other data plane nodes is what distinguishes them, so without this RPC one control
+// plane network fault becomes a cluster-wide disconnect.
+message ProbeRequest {
+  string from_node = 1;
+  // The prober's view version, so the responder can report skew without a second call.
+  uint64 placement_version = 2;
+}
+
+message ProbeResponse {
+  string node_id = 1;
+  uint64 placement_version = 2;
+  uint64 topology_hash = 3;
+  // Whether the responder's own heartbeats are currently landing on the leader.
+  //
+  // Carried because it turns arbitration from a guess into a measurement: if the peers
+  // that answer also report the control plane unreachable, the fault is the control
+  // plane's and no node should isolate itself. The verdict is still decided by the
+  // fraction of peers that answered at all -- this only makes the reason loggable.
+  bool control_plane_reachable = 4;
+}
+
+// RouteProbe is the arbitration surface. Every data plane node serves it, including nodes
+// holding no directory and no connections: the question is "can I reach you", and an
+// unimplemented method would answer it wrongly.
+service RouteProbe {
+  rpc Probe(ProbeRequest) returns (ProbeResponse);
+}

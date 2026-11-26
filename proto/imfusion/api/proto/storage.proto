@@ -1,0 +1,320 @@
+syntax = "proto3";
+
+// Node-to-node replicated storage contract.
+// Spec: .kiro/specs/signaling-placement/replicated-storage.md §9
+//
+// Two RPCs, and the asymmetry between them is the model (§3):
+//
+//   Write  - any node -> the primary. The primary ORDERS: it evaluates preconditions and
+//            assigns revisions.
+//   Apply  - the primary -> each in-sync replica. A replica OBEYS: it writes the revisions it
+//            was given, verbatim. A replica that re-decided could reach a different answer
+//            and diverge while looking perfectly healthy.
+//
+// There is no quorum and no replication log. A write succeeds only when every in-sync replica
+// has it durably, which is what makes a read on the primary safe without a read barrier.
+//
+// Wire format only: nothing here enters the Raft log or a snapshot. Dependency direction is
+// one way — storage.v1 depends on nothing in this repository, because the store has no
+// business semantics to share.
+package easemob.imfusion.storage.v1;
+
+option go_package = "github.com/easemob/easemob-im-fusion/api/proto/gen/go/storage/v1;storagev1";
+
+// StorageStatus is the outcome of a storage RPC.
+//
+// Every value exists because the caller's correct response differs. In particular UNKNOWN is
+// NOT a failure: replicated-storage.md §9 requires it to be distinguishable, because the
+// write may well have taken effect and a caller that rolls back is as wrong as one that
+// assumes success.
+enum StorageStatus {
+  // Unset. Treated as a protocol error rather than as OK: a response whose status was never
+  // filled in would otherwise read as success.
+  STORAGE_STATUS_UNSPECIFIED = 0;
+  STORAGE_STATUS_OK = 1;
+  // The receiving node is not the primary for this placement key. The response carries the
+  // primary and the version that said so, so the caller can forward instead of polling.
+  STORAGE_STATUS_NOT_PRIMARY = 2;
+  // The request was issued under a different view than the receiver's committed one. Covers
+  // both directions: an older version from a deposed primary, and a newer one meaning the
+  // receiver itself is behind.
+  STORAGE_STATUS_STALE_PLACEMENT = 3;
+  // The receiving replica has not finished catching up, so it may neither serve strongly
+  // consistent reads nor accept writes.
+  STORAGE_STATUS_REPLICA_NOT_CAUGHT_UP = 4;
+  // The in-sync set is smaller than min_replicas, so writes fail closed rather than quietly
+  // promising less durability than they deliver.
+  STORAGE_STATUS_INSUFFICIENT_REPLICAS = 5;
+  // A precondition did not hold. A normal outcome of concurrent business operations: re-read
+  // and recompute.
+  STORAGE_STATUS_REVISION_MISMATCH = 6;
+  // The batch would skip a revision on this replica, which means it missed an earlier batch
+  // and must catch up first. Retrying the same batch cannot fix it.
+  STORAGE_STATUS_REVISION_GAP = 7;
+  // The write committed on the primary but at least one replica neither acknowledged nor
+  // definitively refused. Retry with the same request_id and let deduplication settle it.
+  STORAGE_STATUS_UNKNOWN = 8;
+  // Malformed request: unknown op kind, empty name, revision 0 on an apply, and so on.
+  STORAGE_STATUS_INVALID_REQUEST = 9;
+}
+
+// StorageOpKind selects what an operation does.
+enum StorageOpKind {
+  STORAGE_OP_KIND_UNSPECIFIED = 0;
+  STORAGE_OP_KIND_PUT = 1;
+  // A tombstone, not an erase: a replica catching up has to learn that the key was deleted,
+  // and dropping the record outright would let an older copy resurface as a "missing key"
+  // that catch-up then fills back in.
+  STORAGE_OP_KIND_DELETE = 2;
+}
+
+// StoragePreconditionMode is the compare half of compare-and-swap.
+enum StoragePreconditionMode {
+  // Apply unconditionally.
+  STORAGE_PRECONDITION_MODE_UNSPECIFIED = 0;
+  // Require that no live value exists. A tombstoned key satisfies it.
+  STORAGE_PRECONDITION_MODE_ABSENT = 1;
+  // Require the live value to be at exactly expected_revision.
+  STORAGE_PRECONDITION_MODE_REVISION = 2;
+}
+
+// StorageOp is one operation in a write submitted to the primary.
+//
+// It carries only the name, not a namespace or a placement key: those live on the request, so
+// a batch spanning two placement keys is not representable. Validating that afterwards would
+// be weaker — the illegal state simply cannot be built, and it matters because two placement
+// keys may live on two different primaries.
+message StorageOp {
+  StorageOpKind kind = 1;
+  // name is the key inside the placement key's keyspace, as opaque bytes. Callers may put any
+  // byte in it — the offline queue encodes fixed-width big-endian integers so that key order is
+  // numeric order. It was a string until 2026-10-22, and proto3 refuses to marshal a string that
+  // is not valid UTF-8, so every replicated write whose name held a byte >= 0x80 failed
+  // (storage-repair-isolation.md RC1). Same field number and wire type as before.
+  bytes name = 2;
+  bytes value = 3;
+  StoragePreconditionMode precondition = 4;
+  // Meaningful only with STORAGE_PRECONDITION_MODE_REVISION. Zero is invalid there: revision
+  // 0 never exists, so it can only be an unset field where ABSENT was meant, and left to run
+  // it would fail every time and look like permanent contention.
+  uint64 expected_revision = 5;
+}
+
+// StorageApplyOp is one operation in a batch the primary has already sequenced.
+//
+// It has a revision instead of a precondition, and that substitution is the whole contract: a
+// replica must not evaluate preconditions. The primary evaluated them against the state it
+// sequenced, and a replica re-evaluating could fail a check the primary passed — surfacing as
+// one replica silently missing a value the client was told was durable.
+message StorageApplyOp {
+  StorageOpKind kind = 1;
+  // name is opaque bytes; see StorageOp.name.
+  bytes name = 2;
+  bytes value = 3;
+  // The revision the primary assigned. Never 0.
+  uint64 revision = 4;
+}
+
+// StorageFence carries the versions a request was issued under.
+//
+// Both fields, not one: cluster_generation isolates a disaster-recovered cluster from its own
+// past, while placement_version orders views inside one cluster. A late request from a
+// previous generation can carry a perfectly current-looking placement version.
+message StorageFence {
+  uint64 cluster_generation = 1;
+  uint64 placement_version = 2;
+  // slot_epoch is the sender's ownership epoch for the shard's slot (signaling-placement
+  // correctness C1.3). Replicas refuse a lower or missing epoch and record a higher one.
+  uint64 slot_epoch = 3;
+}
+
+// StorageWriteRequest is a batch submitted to the primary.
+message StorageWriteRequest {
+  string namespace = 1;
+  // placement_key is the store key's placement segment — the hash tag. It decides which node
+  // and which shard holds every key in this batch. It is NOT a username: a namespace chooses
+  // what to place by, and the offline queue happens to choose the recipient's user key, which
+  // is why its primary coincides with that user's routing owner.
+  string placement_key = 2;
+  StorageFence fence = 3;
+  repeated StorageOp ops = 4;
+  // request_id makes the batch idempotent.
+  string request_id = 5;
+  // receipt is opaque bytes recorded with the deduplication record and returned verbatim on a
+  // deduplicated retry.
+  //
+  // It exists because "already applied" is not a usable answer on its own: a caller that
+  // assigned identifiers inside the batch has no other way to learn what it already committed
+  // after a timeout.
+  bytes receipt = 6;
+  // from_node is the caller's node id, for diagnostics only. Authorization comes from the
+  // peer credential, never from this string.
+  string from_node = 7;
+}
+
+message StorageWriteResponse {
+  StorageStatus status = 1;
+  // revisions has one entry per op, in order. Empty when the batch was deduplicated or the
+  // status is not OK/UNKNOWN.
+  //
+  // Present on UNKNOWN as well, deliberately: the revisions are real — the batch committed on
+  // the primary — and a caller retrying needs to be able to recognise its own write.
+  repeated uint64 revisions = 2;
+  bool deduped = 3;
+  bytes receipt = 4;
+  // primary is set on NOT_PRIMARY so the caller can forward rather than poll.
+  string primary = 5;
+  // placement_version is the receiver's committed version, set whenever it disagrees with the
+  // request's, so the caller learns which view to refresh to.
+  uint64 placement_version = 6;
+  // message is human readable detail for logs. Clients MUST branch on status, not on this.
+  string message = 7;
+}
+
+// StorageApplyRequest is a primary-sequenced batch destined for an in-sync replica.
+message StorageApplyRequest {
+  string namespace = 1;
+  string placement_key = 2;
+  StorageFence fence = 3;
+  repeated StorageApplyOp ops = 4;
+  // request_id and receipt replicate the deduplication record, because deduplication has to
+  // survive a change of primary: a client retrying after a failover reaches a different node,
+  // and a record that stayed on the old primary would let the retry apply a second time.
+  string request_id = 5;
+  bytes receipt = 6;
+  string from_node = 7;
+}
+
+message StorageApplyResponse {
+  // OK means the batch is DURABLE on this replica. Acknowledging before its own fsync would
+  // make write-all vacuous: the batch could then be lost by the very crash it was replicated
+  // to survive.
+  StorageStatus status = 1;
+  uint64 placement_version = 2;
+  string message = 3;
+}
+
+// StorageShardPhase is whether a shard may serve.
+enum StorageShardPhase {
+  STORAGE_SHARD_PHASE_UNSPECIFIED = 0;
+  // Aligned and serving.
+  STORAGE_SHARD_PHASE_READY = 1;
+  // Being filled or repaired, and therefore refusing reads as well as writes. Refusing reads is
+  // the point: a partial shard answers "no such key" for everything it has not received, which a
+  // caller cannot distinguish from an empty one.
+  STORAGE_SHARD_PHASE_CATCHING_UP = 2;
+  // Out of service while its primary realigns it. Refuses reads and writes like CATCHING_UP, but
+  // says the node already served the shard, so it never takes the node out of the ring. A
+  // primary reconciling sends this; a receiver that gets CATCHING_UP from an older primary
+  // records it as REPAIRING for the same reason.
+  STORAGE_SHARD_PHASE_REPAIRING = 3;
+}
+
+// StorageShardRef names one shard of one namespace.
+//
+// Namespace-scoped because shards partition a namespace's keyspace: two namespaces both have a
+// shard 7 and they catch up independently.
+message StorageShardRef {
+  string namespace = 1;
+  uint32 shard = 2;
+}
+
+// StorageShardPhaseRequest takes a shard in or out of service.
+//
+// Sent by the primary during reconciliation. A replica has to leave service before it can be
+// repaired, because installing records that skip revisions is refused on a serving shard — outside
+// a repair a skipped revision means a lost batch, and writing anyway would hide it.
+message StorageShardPhaseRequest {
+  StorageShardRef shard = 1;
+  StorageShardPhase phase = 2;
+  StorageFence fence = 3;
+  string from_node = 4;
+}
+
+message StorageShardPhaseResponse {
+  StorageStatus status = 1;
+  uint64 placement_version = 2;
+  string message = 3;
+}
+
+// StorageSnapshotRequest reads one page of a shard.
+message StorageSnapshotRequest {
+  StorageShardRef shard = 1;
+  // start_after is the opaque cursor from the previous page. It is a physical key, and callers
+  // MUST NOT construct one: doing so would be reimplementing the key layout, and a cursor built
+  // from a different layout silently skips records.
+  bytes start_after = 2;
+  int32 limit = 3;
+  StorageFence fence = 4;
+  string from_node = 5;
+}
+
+// StorageSnapshotRecord is one record of a shard export.
+//
+// Tombstones and deduplication records travel with the values, unlike an ordinary read. A replica
+// that received only live values would treat a deleted key as one it never heard of — and the next
+// reconciliation would copy it back from whoever still had it, undoing the deletion. A replica
+// missing deduplication records would apply a client's retry a second time after a failover.
+message StorageSnapshotRecord {
+  string placement_key = 1;
+  // name is opaque bytes; see StorageOp.name.
+  bytes name = 2;
+  bytes value = 3;
+  uint64 revision = 4;
+  bool deleted = 5;
+  // request_id is set when this record is a deduplication record rather than a value.
+  string request_id = 6;
+}
+
+message StorageSnapshotResponse {
+  StorageStatus status = 1;
+  repeated StorageSnapshotRecord records = 2;
+  bytes next_after = 3;
+  bool has_more = 4;
+  // shard_count is the count the responding node's keys are written under.
+  //
+  // Returned so the caller can refuse a mismatch instead of merging against a different layout: a
+  // reconciliation compares two orderings, and two nodes with different shard counts produce
+  // different ones — the merge would then report records as missing on whichever side sorts
+  // differently, inventing repairs and skipping real ones.
+  int32 shard_count = 5;
+  uint64 placement_version = 6;
+  string message = 7;
+}
+
+// StorageAdoptRequest installs snapshot or repair records on a shard that is catching up.
+//
+// Distinct from Apply because the rules differ: Apply demands the next revision in order, while
+// this accepts any higher revision. A snapshot is nothing but gaps, so the two cannot share a
+// method without the gap check becoming meaningless.
+message StorageAdoptRequest {
+  StorageShardRef shard = 1;
+  repeated StorageSnapshotRecord records = 2;
+  StorageFence fence = 3;
+  string from_node = 4;
+}
+
+message StorageAdoptResponse {
+  StorageStatus status = 1;
+  uint64 placement_version = 2;
+  string message = 3;
+}
+
+// StorageService is the node-to-node surface.
+//
+// There is deliberately no Get or Scan here. Reads are served by the primary, which is also
+// the routing owner of the key, so the reader is in-process; a remote read RPC would exist
+// only to let a non-owner read, and that is the pattern this design removes — a replica read
+// is stale by construction and would have to be declared as such at every call site.
+service StorageService {
+  // Write submits a batch to the primary of the request's placement key.
+  rpc Write(StorageWriteRequest) returns (StorageWriteResponse);
+  // Apply replicates a sequenced batch to an in-sync replica.
+  rpc Apply(StorageApplyRequest) returns (StorageApplyResponse);
+  // SetShardPhase takes a shard in or out of service during reconciliation.
+  rpc SetShardPhase(StorageShardPhaseRequest) returns (StorageShardPhaseResponse);
+  // SnapshotShard exports one page of a shard for comparison or catch-up.
+  rpc SnapshotShard(StorageSnapshotRequest) returns (StorageSnapshotResponse);
+  // AdoptShard installs records on a shard that is catching up.
+  rpc AdoptShard(StorageAdoptRequest) returns (StorageAdoptResponse);
+}

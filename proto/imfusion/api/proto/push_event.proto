@@ -1,0 +1,29 @@
+syntax = "proto2";
+
+package easemob.imfusion.push.v1;
+
+import "google/protobuf/struct.proto";
+
+option go_package = "github.com/easemob/easemob-im-fusion/api/proto/gen/go/push/v1;pushv1";
+
+// Shared server-only push metadata, not a client signaling body.
+// Business plugins construct this object. The connection layer decides whether
+// to publish, enriches online_resources, then uses protojson (UseProtoNames=false).
+// Do not use encoding/json on the generated Go struct.
+message PushEvent {
+  optional string org = 1 [json_name = "org"];
+  optional string app = 2 [json_name = "app"];
+  optional string username = 3 [json_name = "username"];
+  optional string from = 4 [json_name = "from"];
+  optional PushMessage push_message = 5 [json_name = "pushMessage"];
+  // Business-owned data: Call supplies call_id. The connection layer treats it
+  // as opaque and must not merge it into push control fields.
+  optional google.protobuf.Struct ext = 6 [json_name = "ext"];
+  repeated string online_resources = 7 [json_name = "online_resources"];
+}
+
+message PushMessage {
+  optional string title = 1 [json_name = "title"];
+  optional string content = 2 [json_name = "content"];
+  optional string sub_title = 3 [json_name = "sub_title"];
+}
